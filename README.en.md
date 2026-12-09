@@ -20,7 +20,7 @@ Under Resources → Blacklist and trial, teachers can generate the final answer 
 
 Version 2.4.1 aligns card headings, form controls, refresh actions, and the backup/upgrade columns. Sticky primary and secondary tabs stay together while scrolling. Teacher previews show the model's display name, keep action widths stable, and collapse long question headings without discarding their text. See the [visual verification report](docs/ui/2026-10-26-visual-alignment.md).
 
-Download the [Windows x64 release](https://github.com/bd4rex/EduGate-standalone/releases/tag/v2.4.1). This release does not include a new macOS binary; macOS source support remains available.
+Download the [Windows x64 release](https://github.com/bd4rex/edu_edugate-standalone/releases/tag/v2.4.1). This release does not include a new macOS binary; macOS source support remains available.
 
 The [2.3 → 2.4 process archive](docs/history/releases-2.3-to-2.4.md) preserves the original Windows packages and a separate runtime-source history. Reconstructed historical sources are verified against release bytecode and explicitly labelled with their archival date and scope.
 
