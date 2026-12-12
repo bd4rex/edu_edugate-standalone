@@ -22,13 +22,13 @@ runtime/venv/bin/python desktop/edugate_standalone.py
 
 ## Packaging
 
-Run `build_windows.bat` for the Windows portable folder, package manifest, and upgrade ZIP under `dist/releases/2.4.0-<timestamp>/`. On Apple Silicon, run:
+Run `build_windows.bat` to create a Windows portable folder, package manifest, upgrade ZIP and `SHA256SUMS.txt` under `dist/releases/2.5.0-<timestamp>/`. Use the following command on Apple Silicon.
 
 ```bash
-EDUGATE_VERSION=2.4.0 desktop/build_macos.sh
+EDUGATE_VERSION=2.5.0 desktop/build_macos.sh
 ```
 
-The macOS script creates `dist/EduGate.app` and the versioned macOS ZIP, applies an ad-hoc signature, and verifies the bundle. Without an Apple Developer ID certificate the app cannot be notarized, so release instructions must retain the first-launch Control-click guidance. v2.4.0 ships a Windows binary only; a real macOS build and acceptance run are still required.
+The macOS script creates `dist/EduGate.app` and the versioned macOS ZIP, applies an ad-hoc signature, and verifies the bundle. Without an Apple Developer ID certificate the app cannot be notarized, so release instructions must retain the first-launch Control-click guidance. v2.5.0 ships a Windows binary only; a real macOS build and acceptance run are still required.
 
 Resources / Blacklist and trial generates complete answers using saved model and classroom settings, including follow-ups, without adding student records. The configured upstream answer model must be available. The offline package bundles the application and retrieval model, not an answer-generating model.
 

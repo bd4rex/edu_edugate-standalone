@@ -12,15 +12,21 @@ EduGate runs on a teacher's 64-bit Windows computer or Apple Silicon Mac for a s
 
 It can also act as a classroom AI relay: trusted backend clients use an OpenAI-compatible API, while teaching webpages use a scoped student-session streaming API.
 
-## v2.4.1: portable classrooms, full teacher previews, and UI alignment
+## v2.5.0 classroom reliability and data protection
+
+[Windows x64 release](https://github.com/bd4rex/edu_edugate-standalone/releases/tag/v2.5.0) · [Release notes in Chinese](docs/releases/v2.5.0.md)
+
+The built-in Demo isolates conversations by instance, lesson and session. Both teacher previews and the Demo send the last ten messages. Incomplete responses require manual retry. Answers based on classroom materials wait for a final access check before delivery.
+
+Back up your data before upgrading under **System → Backup and upgrade**. A full restore replaces materials and published pages even when the backup contains none. It validates the databases, checks the v4 file manifest, and retains the previous data for rollback. Complete v3 exports from 2.4.1 remain supported. Keep backups private because they include portable credentials and student records. Only Windows x64 binaries are published for this version.
+
+## Portable classrooms and teacher previews
 
 The Windows release uses a portable folder, one EXE launcher, and a browser interface. Keep the complete folder when moving between computers. Directory isolation, confirmed safe exit, and data-preserving program upgrades are included.
 
-Under Resources → Blacklist and trial, teachers can generate the final answer a student would receive, using the saved model, teaching policy, lesson scope, and global blacklist. The preview shows question checks, evidence decisions, final-answer checks, and references. Follow-up questions are supported; a new-round button clears the preview context. Previews work before class starts, have a separate request-log route, and never enter student classroom records.
+Under Resources → Blacklist and trial, teachers can generate the final answer a student would receive, using the saved model, teaching policy, lesson scope, and global blacklist. The preview shows question checks, retrieval decisions, source filtering, final-answer checks, and references. Follow-up questions are supported; a new-round button clears the preview context. Previews work before class starts, have a separate request-log route, and never enter student classroom records.
 
 Version 2.4.1 aligns card headings, form controls, refresh actions, and the backup/upgrade columns. Sticky primary and secondary tabs stay together while scrolling. Teacher previews show the model's display name, keep action widths stable, and collapse long question headings without discarding their text. See the [visual verification report](docs/ui/2026-10-26-visual-alignment.md).
-
-Download the [Windows x64 release](https://github.com/bd4rex/edu_edugate-standalone/releases/tag/v2.4.1). This release does not include a new macOS binary; macOS source support remains available.
 
 The [2.3 → 2.4 process archive](docs/history/releases-2.3-to-2.4.md) preserves the original Windows packages and a separate runtime-source history. Reconstructed historical sources are verified against release bytecode and explicitly labelled with their archival date and scope.
 
@@ -95,7 +101,7 @@ python -m compileall -q backend\app
 
 The backend is split into application composition (`main.py`), shared state, dependencies, chat services, a published-page store, schemas, runtime configuration, and domain routers. See the [Chinese documentation index](docs/README.md) and the [teaching page publishing guide](docs/教学网页发布.md) for the maintained operations, security, and development guides.
 
-Build the Windows folder with `desktop\build_windows.bat`. On Apple Silicon, use Python 3.10–3.12 and run `EDUGATE_VERSION=2.4.1 desktop/build_macos.sh` to retain the macOS 11 target and produce the signed `.app` and release ZIP. The build scripts prepare and bundle the pinned embedding model.
+Build the Windows folder with `desktop\build_windows.bat`. On Apple Silicon, use Python 3.10–3.12 and run `EDUGATE_VERSION=2.5.0 desktop/build_macos.sh` to retain the macOS 11 target and produce the signed `.app` and release ZIP. The build scripts prepare and bundle the pinned embedding model.
 
 
 ## Portable folders and data-preserving upgrades
@@ -104,6 +110,6 @@ On Windows, carry the complete folder and launch its single `EduGate-Standalone.
 
 Use **End class and exit** (Chinese UI: 结束课堂并退出), then wait for the Windows confirmation before safely ejecting the drive. A disconnected browser is not proof that data was saved. The local OS helper checks that the application process exited and that database flushing completed.
 
-Under System / Program upgrade, upload the new program release ZIP. It validates the manifest, ends the class, saves, replaces only program files, and restarts. `config` and `data` remain in place; previous program files are kept under `data/updates`. Replacement failures attempt rollback. Do not unplug during an upgrade. The package includes the runtime and retrieval model; AI answers still require access to the configured upstream service.
+Under System / Backup and upgrade, upload the new program release ZIP. It validates the manifest, ends the class, saves, replaces only program files, and restarts. `config` and `data` remain in place; previous program files are kept under `data/updates`. Replacement failures attempt rollback. Do not unplug during an upgrade. The package includes the runtime and retrieval model; AI answers still require access to the configured upstream service.
 
 New builds go to a fresh `dist/releases/<version>-<timestamp>/` directory instead of overwriting an existing portable folder. Real-process acceptance is available through `desktop/verify_portable.py --package <clean-package-folder> --upgrade <release.zip>`. This simulates relocation on the development computer; a second physical classroom PC and its LAN policy still need on-site acceptance.

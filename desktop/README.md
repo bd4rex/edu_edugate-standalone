@@ -37,23 +37,24 @@ runtime/venv/bin/python desktop/edugate_standalone.py
 Windows 运行 `build_windows.bat`。脚本验证 Python 版本，创建 `.venv-build`，安装 PyInstaller 和后端依赖，并生成：
 
 ```text
-dist\releases\2.4.0-时间戳\
+dist\releases\2.5.0-时间戳\
   EduGate-Standalone\
     EduGate-Standalone.exe
     README.txt
     package.json
     _internal\
-  EduGate-Standalone-2.4.0-windows-x64.zip
+  EduGate-Standalone-2.5.0-windows-x64.zip
+  SHA256SUMS.txt
   release.json
 ```
 
 Apple Silicon Mac 运行：
 
 ```bash
-EDUGATE_VERSION=2.4.0 desktop/build_macos.sh
+EDUGATE_VERSION=2.5.0 desktop/build_macos.sh
 ```
 
-脚本生成 `dist/EduGate.app` 和对应版本的 macOS ZIP，执行 ad-hoc 签名并验证应用包结构。没有 Apple Developer ID 时无法完成公证，发布说明必须保留首次 Control 点击打开的提示。v2.4.0 本次只交付 Windows 二进制，macOS 构建仍需在真实设备验收。
+脚本生成 `dist/EduGate.app` 和对应版本的 macOS ZIP，执行 ad-hoc 签名并验证应用包结构。没有 Apple Developer ID 时无法完成公证，发布说明必须保留首次 Control 点击打开的提示。v2.5.0 本次只交付 Windows 二进制，macOS 构建仍需在真实设备验收。
 
 “资源 → 黑名单与试问”使用已保存的模型和课堂规则生成完整回答，可在课前连续追问，不写入学生记录。该功能需要配置的上游模型可用；离线打包的是运行环境与资料检索模型，不是回答模型。
 

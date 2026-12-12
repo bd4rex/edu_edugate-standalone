@@ -12,13 +12,21 @@ EduGate 在教师的 64 位 Windows 电脑或 Apple 芯片 Mac 上运行，面�
 
 它也可以作为教室内的 AI 中转站：为后端应用提供 OpenAI-compatible API，为学习单和网页课件提供带学生会话隔离的流式接口。
 
-## v2.4.1：便携课堂、完整 AI 试问与界面对齐
+## v2.5.0 课堂可靠性与数据保护
+
+[下载 Windows x64 便携版](https://github.com/bd4rex/edu_edugate-standalone/releases/tag/v2.5.0) · [18 项修复](docs/releases/v2.5.0.md) · [升级与恢复](docs/便携运行与升级.md) · [验收记录](docs/便携版验收.md)
+
+- **换班**　同一链接可继续使用。内置 Demo 只在同一课次和有效会话内恢复对话，回答中断可手动重试。
+- **备课**　教师试问和 Demo 采用相同的最近 10 条消息。提问、检索、资料过滤和最终回答分开显示。改名保留可确认的资料属性，无法确认的移动先按教师资料处理。
+- **数据**　完整备份先等待已接收的记录写入，恢复时核对清单和数据库。空资料库和空网页列表也会恢复，遇到未完成的替换可回滚。便携密钥文件和备份含明文密钥，请私密保管。
+- **升级**　原用户请先下载数据备份，再在“系统 → 备份与升级”中选择新版程序 ZIP。新用户解压到独立文件夹。本次发布 Windows x64，macOS 保留源码支持。
+
+## 便携课堂
 
 - Windows 使用“便携文件夹＋一个 EXE＋网页操作”，换电脑携带完整文件夹；支持目录隔离、安全退出和保留资料的程序升级。
 - 教师端统一为“控制、记录、资源、系统”；资源与系统按任务分组选项卡。
 - “资源 → 黑名单与试问”可直接生成学生会收到的最终回答，沿用已保存的模型、教学策略、资料范围及黑名单，并展示检查结果和引用。支持连续追问及新一轮试问，不写入学生课堂记录，课前也能使用。
 - 2.4.1 补齐卡片标题、选择框、按钮及备份/升级双栏的对齐；两级导航随滚动贴合，试问显示模型名称，长提问可折叠展开。见[视觉检查记录](docs/ui/2026-10-26-visual-alignment.md)。
-- 本次提供 [Windows x64 Release](https://github.com/bd4rex/edu_edugate-standalone/releases/tag/v2.4.1)。macOS 源码继续维护，本次不提供新的 macOS 二进制包。
 
 历史发行包与代码演进见 [2.3 → 2.4 过程归档](docs/history/releases-2.3-to-2.4.md)。历史运行源码按发行包核验还原，并明确标注补录日期和范围。
 
@@ -146,7 +154,7 @@ IP 白名单是局域网准入控制，不是可替代密码的身份认证：�
 ## 代码结构
 
 ```text
-EduGate-standalone/
+edu_edugate-standalone/
 ├─ backend/
 │  ├─ app/
 │  │  ├─ main.py                # FastAPI 装配、中间件、路由注册和静态页面挂载
@@ -175,6 +183,7 @@ EduGate-standalone/
 │  │  ├─ knowledge.py           # 本地资料解析、切片和检索
 │  │  ├─ litellm_client.py      # OpenAI-compatible 上游 HTTP 客户端
 │  │  ├─ security.py            # 会话、课堂令牌和限流基础设施
+│  │  ├─ restore.py             # 受管数据切换、确认和回滚
 │  │  └─ system_ops.py          # 备份、恢复、目录与高级设置
 │  ├─ tests/                    # 后端、权限、分发和回归测试
 │  ├─ requirements.txt          # 运行依赖
@@ -214,7 +223,7 @@ python -m pytest -q -p no:cacheprovider -m "not e2e" --basetemp=.pytest-tmp --co
 python -m compileall -q backend\app
 ```
 
-Windows 打包运行 `desktop\build_windows.bat`，输出位于新的 `dist/releases/版本-时间/` 目录，并生成可用于网页升级的 ZIP。Apple Silicon Mac 使用 Python 3.10–3.12 运行 `EDUGATE_VERSION=2.4.1 desktop/build_macos.sh`，保持 macOS 11 兼容目标。打包脚本会准备并包含本地语义模型。
+Windows 打包运行 `desktop\build_windows.bat`，输出位于新的 `dist/releases/版本-时间/` 目录，并生成可用于网页升级的 ZIP。Apple Silicon Mac 使用 Python 3.10–3.12 运行 `EDUGATE_VERSION=2.5.0 desktop/build_macos.sh`，保持 macOS 11 兼容目标。打包脚本会准备并包含本地语义模型。
 
 ## 文档
 
