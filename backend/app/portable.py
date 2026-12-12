@@ -11,6 +11,7 @@ import os
 import re
 import stat
 import shutil
+import time
 import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -24,13 +25,28 @@ DATA_PATHS = {
 }
 
 
+def replace_file(temporary: Path, destination: Path) -> None:
+    """Repeat only Windows sharing/access failures, never a partial copy."""
+    for delay in (0.025, 0.05, 0.1, 0.2, 0):
+        try:
+            os.replace(temporary, destination)
+            return
+        except PermissionError as error:
+            if not delay or getattr(error, "winerror", None) not in {5, 32, 33}:
+                raise
+            time.sleep(delay)
+
+
 def write_json(path: Path, value: dict) -> None:
     temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        json.dump(value, handle, ensure_ascii=False, indent=2)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    try:
+        with temporary.open("x", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        replace_file(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def instance_id(data_dir: Path) -> str:
@@ -77,7 +93,8 @@ class DirectoryLock:
 def contained_directory(root: Path, path: Path) -> Path:
     """Do not let a junction/symlink redirect a portable folder to another owner."""
     root = root.resolve()
-    if not path.resolve().is_relative_to(root):
+    path = path.absolute()
+    if not path.is_relative_to(root) or not path.resolve().is_relative_to(root):
         raise ValueError(f"便携目录不能指向程序文件夹之外：{path.name}")
     current = path
     while current != root:

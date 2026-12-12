@@ -35,6 +35,12 @@ class ChatRequest(BaseModel):
     _knowledge_check_usage: dict[str, Any] = PrivateAttr(default_factory=dict)
     _knowledge_policy: KnowledgePolicy | None = PrivateAttr(default=None)
     _policy_check_ms: float = PrivateAttr(default=0)
+    _question_policy: str = PrivateAttr(default="not_checked")
+    _question_topic: str = PrivateAttr(default="")
+    _filtered_sources: int = PrivateAttr(default=0)
+    _filtered_topic: str = PrivateAttr(default="")
+    _answer_policy: str = PrivateAttr(default="not_checked")
+    _answer_topic: str = PrivateAttr(default="")
     _policy_topic: str = PrivateAttr(default="")
     _policy_decision: str = PrivateAttr(default="not_checked")
     _knowledge_local_message: str | None = PrivateAttr(default=None)
@@ -202,6 +208,8 @@ class PythonRunRequest(BaseModel):
 
 
 class StudentJoinResponse(BaseModel):
+    instance_id: str
+    classroom_id: str
     student_token: str
     student_session_id: str
     computer_name: str

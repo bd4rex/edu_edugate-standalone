@@ -14,12 +14,12 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
-from app.portable import package_manifest, write_json
+from app.portable import package_manifest, sha256_file, write_json
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="2.4.1")
+    parser.add_argument("--version", default="2.5.0")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,60}", args.version):
         raise SystemExit("Invalid version")
@@ -37,7 +37,9 @@ def main() -> None:
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as output:
         for relative in [*manifest["files"], "package.json"]:
             output.write(bundle / relative, relative)
-    result = {"directory": str(bundle), "archive": str(archive), "version": args.version,
+    digest = sha256_file(archive)
+    (destination / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+    result = {"directory": str(bundle), "archive": str(archive), "version": args.version, "sha256": digest,
               "file_count": len(manifest["files"]), "uncompressed_bytes": sum(f["size"] for f in manifest["files"].values())}
     write_json(destination / "release.json", result)
     print(json.dumps(result, ensure_ascii=False, indent=2))

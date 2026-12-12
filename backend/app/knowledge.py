@@ -13,6 +13,7 @@ import json
 import struct
 import threading
 import time
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from datetime import datetime, timezone
@@ -81,6 +82,7 @@ class KnowledgeScanResult(BaseModel):
     updated: int = 0
     removed: int = 0
     unchanged: int = 0
+    review_required: int = 0
     skipped: int = 0
     errors: list[str] = Field(default_factory=list)
 
@@ -153,6 +155,7 @@ class KnowledgeStore:
         self.max_upload_bytes = max_upload_bytes
         self.max_pdf_pages = max_pdf_pages
         self._lock = threading.RLock()
+        self._scan_lock = threading.Lock()
         self._job_lock = threading.Lock()
         self._jobs = ThreadPoolExecutor(max_workers=1, thread_name_prefix="edugate-knowledge")
         self._job: dict[str, Any] = {"status": "idle", "action": "", "message": ""}
@@ -217,7 +220,8 @@ class KnowledgeStore:
         if not Path(self.db_path).exists():
             return
         with self._connect() as conn:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise RuntimeError("资料数据库仍被占用，无法确认保存。")
 
     def _init_db(self) -> None:
         with self._connect() as conn:
@@ -271,6 +275,7 @@ class KnowledgeStore:
                 CREATE INDEX IF NOT EXISTS chunks_file_idx ON chunks(file_id);
                 CREATE INDEX IF NOT EXISTS chunks_file_position_idx ON chunks(file_id,chunk_index);
                 CREATE INDEX IF NOT EXISTS files_source_idx ON files(source_id);
+                CREATE TABLE IF NOT EXISTS restricted_hashes (digest TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS knowledge_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 INSERT OR IGNORE INTO knowledge_meta VALUES ('revision', '0');
             """)
@@ -409,6 +414,10 @@ class KnowledgeStore:
         return self.get_file(file_id)
 
     def scan_source(self, source_id: str, *, force: bool = False) -> KnowledgeScanResult:
+        with self._scan_lock:
+            return self._scan_source(source_id, force=force)
+
+    def _scan_source(self, source_id: str, *, force: bool) -> KnowledgeScanResult:
         source_dir = self.source_directory(source_id)
         self.embeddings.load()
         result = KnowledgeScanResult(source_id=source_id)
@@ -422,10 +431,31 @@ class KnowledgeStore:
                 """,
                 (self.embeddings.signature, source_id),
             ).fetchall()
+            marked = conn.execute("SELECT content_hash,metadata_json FROM files WHERE content_hash<>''").fetchall()
+            conn.executemany("INSERT OR IGNORE INTO restricted_hashes VALUES (?)", [
+                (digest,) for digest, metadata in marked
+                if KnowledgeMetadata.model_validate_json(metadata).audience == "teacher"
+            ])
+            restricted = {row[0] for row in conn.execute("SELECT digest FROM restricted_hashes")}
         indexed = {_path_key(self._file_path(row["path"], source_id)): row for row in indexed_rows}
-        discovered: set[str] = set()
-
-        for path in self._scan_paths(source_dir, source_id):
+        paths = self._scan_paths(source_dir, source_id)
+        discovered = {_path_key(path) for path in paths if path.suffix.lower() in SUPPORTED_EXTENSIONS}
+        missing = {key: row for key, row in indexed.items() if key not in discovered}
+        by_digest = defaultdict(list)
+        for row in indexed_rows:
+            by_digest[row["content_hash"]].append(row)
+        # Match both sides before assigning any identity. A duplicated or edited
+        # move must not inherit a less restrictive audience by accident.
+        digests = {}
+        for path in paths:
+            key = _path_key(path)
+            if key in discovered and key not in indexed and path.stat().st_size <= self.max_upload_bytes:
+                digests[key] = _file_hash(path)
+        counts = Counter(digests.values())
+        missing_ids = {row["id"] for row in missing.values()}
+        uncertain = any(counts[row["content_hash"]] != 1 or len(by_digest[row["content_hash"]]) != 1
+                        for row in missing.values())
+        for path in paths:
             self._file_path(str(path), source_id)
             if not path.is_file():
                 continue
@@ -433,7 +463,6 @@ class KnowledgeStore:
                 result.skipped += 1
                 continue
             key = _path_key(path)
-            discovered.add(key)
             relative_name = path.relative_to(source_dir).as_posix()
             try:
                 size = path.stat().st_size
@@ -442,10 +471,17 @@ class KnowledgeStore:
                         status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                         detail=f"File exceeds the {self.max_upload_bytes // (1024 * 1024)} MB upload limit",
                     )
-                content_hash = _file_hash(path)
+                content_hash = digests.get(key) or _file_hash(path)
                 existing = indexed.get(key)
+                candidates = by_digest.get(content_hash, [])
+                moved = (existing is None and len(candidates) == 1 and counts[content_hash] == 1
+                         and candidates[0]["id"] in missing_ids)
+                if moved:
+                    existing = candidates[0]
                 if (
                     existing is not None
+                    and not moved
+                    and existing["filename"] == relative_name
                     and not force
                     and existing["parser_version"] == PARSER_VERSION
                     and not existing["index_error"]
@@ -456,9 +492,15 @@ class KnowledgeStore:
                     result.unchanged += 1
                     continue
                 file_id = existing["id"] if existing is not None else uuid.uuid4().hex
-                filename = existing["filename"] if existing is not None else relative_name
                 content_type = mimetypes.guess_type(path.name)[0]
-                self._index_file(file_id, source_id, filename, path, content_type)
+                review = (existing is None and (uncertain or content_hash in restricted
+                          or len(candidates) > 1 or counts[content_hash] > 1)) or (
+                              existing is not None and existing["content_hash"] != content_hash
+                              and content_hash in restricted)
+                self._index_file(file_id, source_id, relative_name, path, content_type,
+                                 teacher_only=review, expected_hash=content_hash)
+                missing_ids.discard(file_id)
+                result.review_required += int(review)
                 if existing is None:
                     result.added += 1
                 else:
@@ -472,7 +514,6 @@ class KnowledgeStore:
                         conn.execute("UPDATE files SET index_error=? WHERE id=?", (str(detail)[:500], existing["id"]))
                         self._bump_revision(conn)
 
-        missing_ids = [row["id"] for key, row in indexed.items() if key not in discovered]
         if missing_ids:
             with self._lock, self._connect() as conn:
                 conn.executemany("DELETE FROM chunks WHERE file_id = ?", [(file_id,) for file_id in missing_ids])
@@ -484,8 +525,11 @@ class KnowledgeStore:
     def _bump_revision(self, conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE knowledge_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
 
-    def _index_file(self, file_id: str, source_id: str, filename: str, path: Path, content_type: str | None) -> None:
+    def _index_file(self, file_id: str, source_id: str, filename: str, path: Path, content_type: str | None,
+                    *, teacher_only: bool = False, expected_hash: str | None = None) -> None:
         digest = _file_hash(path)
+        if expected_hash and expected_hash != digest:
+            raise HTTPException(status_code=409, detail="资料在扫描过程中发生变化，请重新扫描")
         document = parse_document(path, max_pdf_pages=self.max_pdf_pages)
         chunks = split_sections(document)
         if not chunks:
@@ -502,15 +546,23 @@ class KnowledgeStore:
         with self._lock, self._connect() as conn:
             if _file_hash(path) != digest:
                 raise HTTPException(status_code=409, detail="资料在处理过程中发生变化，请重新扫描")
+            prior = conn.execute("SELECT metadata_json FROM files WHERE id=?", (file_id,)).fetchone()
+            metadata = KnowledgeMetadata.model_validate_json(prior[0]) if prior else KnowledgeMetadata()
+            if teacher_only:
+                metadata.audience = "teacher"
+            if metadata.audience == "teacher":
+                conn.execute("INSERT OR IGNORE INTO restricted_hashes VALUES (?)", (digest,))
             conn.execute("""INSERT INTO files
-                (id,source_id,filename,content_type,size_bytes,path,content_hash,created_at,warnings_json,parser_version)
-                VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-                content_type=excluded.content_type,size_bytes=excluded.size_bytes,path=excluded.path,
+                (id,source_id,filename,content_type,size_bytes,path,content_hash,created_at,warnings_json,parser_version,metadata_json)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                filename=excluded.filename,content_type=excluded.content_type,size_bytes=excluded.size_bytes,path=excluded.path,
+                metadata_json=excluded.metadata_json,
                 content_hash=excluded.content_hash,warnings_json=excluded.warnings_json,
                 parser_version=excluded.parser_version,index_error=''""", (
                     file_id, source_id, filename, content_type, path.stat().st_size,
                     path.relative_to(self.storage_dir).as_posix(), digest, _now(),
                     json.dumps(document.warnings, ensure_ascii=False), PARSER_VERSION,
+                    metadata.model_dump_json(),
                 ))
             conn.execute("DELETE FROM chunks WHERE file_id=?", (file_id,))
             conn.executemany("""INSERT INTO chunks
@@ -528,6 +580,13 @@ class KnowledgeStore:
             metadata = dict(conn.execute("SELECT key,value FROM knowledge_meta").fetchall())
         revision = int(metadata["revision"])
         return f"{metadata['instance']}:{revision}:{INDEX_VERSION}:{self.embeddings.signature}", revision
+
+    @_locked
+    def verify_hits(self, result: KnowledgeSearchResult, source_id: str, scope: KnowledgeScope) -> None:
+        if self._index_identity()[1] == result.revision:
+            return
+        for hit in result.hits:
+            self.citation(hit.chunk_id, source_id, scope, content_hash=hit.content_hash)
 
     def _index_rows(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -561,8 +620,8 @@ class KnowledgeStore:
         self.get_source(source_id)
         with self._connect() as conn:
             for file_id in scope.file_ids:
-                row = conn.execute("SELECT source_id,metadata_json FROM files WHERE id=?", (file_id,)).fetchone()
-                if not row or row["source_id"] != source_id:
+                row = conn.execute("SELECT source_id,metadata_json,index_error FROM files WHERE id=?", (file_id,)).fetchone()
+                if not row or row["source_id"] != source_id or row["index_error"]:
                     raise HTTPException(status_code=400, detail="课堂资料范围包含其他知识库或不存在的文件")
                 if json.loads(row["metadata_json"]).get("audience") == "teacher":
                     raise HTTPException(status_code=400, detail="教师参考资料不能加入学生课堂范围")
@@ -582,8 +641,10 @@ class KnowledgeStore:
 
     @_locked
     def update_file_metadata(self, file_id: str, metadata: KnowledgeMetadata) -> KnowledgeFile:
-        self.get_file(file_id)
+        file = self.get_file(file_id)
         with self._connect() as conn:
+            if metadata.audience == "teacher" and file.content_hash:
+                conn.execute("INSERT OR IGNORE INTO restricted_hashes VALUES (?)", (file.content_hash,))
             conn.execute("UPDATE files SET metadata_json=? WHERE id=?", (metadata.model_dump_json(), file_id))
             self._bump_revision(conn)
         return self.get_file(file_id)
@@ -646,8 +707,11 @@ class KnowledgeStore:
             self._jobs = None
 
     def _scan_paths(self, source_dir: Path, source_id: str) -> list[Path]:
+        def unreadable(error: OSError) -> None:
+            raise HTTPException(409, "部分资料目录无法读取。请检查 U 盘后重试，原索引已保留。") from error
+
         paths = []
-        for current, directories, filenames in os.walk(source_dir, followlinks=False):
+        for current, directories, filenames in os.walk(source_dir, followlinks=False, onerror=unreadable):
             for name in directories + filenames:
                 path = self._file_path(str(Path(current) / name), source_id)
                 if name in filenames:

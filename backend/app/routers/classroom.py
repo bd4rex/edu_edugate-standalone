@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi.concurrency import run_in_threadpool
 
 from app.core import (
     _client_ip,
     _computer_name,
     business_db,
     classroom_access,
+    instance_id,
     rate_limiter,
     require_admin,
     secret_store,
@@ -64,12 +66,24 @@ async def classroom_join(
     if lease.revoked:
         raise HTTPException(status_code=403, detail="Classroom is not active")
     return StudentJoinResponse(
+        instance_id=instance_id,
+        classroom_id=lease.id,
         student_token=token,
         student_session_id=record.student_id,
         computer_name=record.computer_name,
         client_ip=record.client_ip,
         expires_in=max(0, int(record.expires_at - time.time())),
     )
+
+
+@router.get("/classroom/session")
+async def classroom_session(x_student_token: str = Header(default="", alias="X-Student-Token")) -> dict[str, str]:
+    """A read-only heartbeat. Never renew a revoked token or spend the AI quota."""
+    lease = classroom_access.lease()
+    record = student_sessions.resolve(x_student_token, classroom_token=classroom_access.token(), classroom_id=lease.id)
+    if not record or lease.revoked or not classroom_access.active():
+        raise HTTPException(401, "课堂已结束或学生会话已失效")
+    return {"instance_id": instance_id, "classroom_id": lease.id, "student_session_id": record.student_id}
 
 
 @router.get("/admin/classroom", dependencies=[Depends(require_admin)])
@@ -138,7 +152,8 @@ async def list_classroom_records(
     return {
         "recording_enabled": settings.classroom_recording_enabled,
         "retention_days": settings.classroom_record_retention_days,
-        "records": business_db.list_classroom_records(
+        "records": await run_in_threadpool(
+            business_db.list_classroom_records,
             teacher_username=current_teacher["username"],
             limit=limit,
         ),
@@ -149,12 +164,19 @@ async def list_classroom_records(
 async def get_classroom_record(
     run_id: str,
     limit: int = 1000,
+    after_id: int = 0,
+    kind: Literal["chat", "python"] | None = None,
+    student_session_id: str | None = None,
     current_teacher: dict[str, Any] = Depends(require_admin),
 ) -> dict[str, Any]:
-    record = business_db.get_classroom_record(
+    record = await run_in_threadpool(
+        business_db.get_classroom_record,
         run_id,
         teacher_username=current_teacher["username"],
         limit=limit,
+        after_id=after_id,
+        kind=kind,
+        student_session_id=student_session_id,
     )
     if record is None:
         raise HTTPException(status_code=404, detail="Classroom record not found")

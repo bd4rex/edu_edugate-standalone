@@ -164,6 +164,7 @@ def test_route_inventory_openapi_and_root_redirect_are_complete(client: TestClie
         ("POST", "/auth/logout"),
         ("POST", "/auth/password"),
         ("POST", "/classroom/join"),
+        ("GET", "/classroom/session"),
         ("POST", "/chat"),
         ("POST", "/chat/stream"),
         ("POST", "/v1/chat/completions"),
@@ -553,7 +554,7 @@ def test_system_read_endpoints_settings_backup_restore_and_actions(
 
     system_control.bind(lambda action: None)
     monkeypatch.setattr("app.routers.system.save_restore_archive", fake_save)
-    monkeypatch.setattr(system_control, "request", lambda action: action == "restart")
+    monkeypatch.setattr(system_control, "request", lambda action, **kwargs: action == "restart")
     restored = client.post(
         "/admin/system/restore",
         headers=admin_headers,

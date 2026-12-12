@@ -132,6 +132,7 @@ async def _check_blacklist(request: ChatRequest, scenario: TeachingScenario) -> 
         request._knowledge_policy = current.model_copy(deep=True)
         decision, topic = "unavailable", ""
     request._policy_check_ms += (time.perf_counter()-started)*1000
+    request._question_policy, request._question_topic = decision, topic
     _set_policy_decision(request, decision, topic)
     return decision != "allowed"
 
@@ -148,11 +149,13 @@ async def _check_generated_answer(response: dict[str, Any], request: ChatRequest
     # Check the answer and its visible references together before releasing either.
     reviewed = _full_response_content(response)
     if not reviewed.strip():
+        request._answer_policy = "unavailable"
         _set_policy_decision(request, "unavailable")
         return _strict_knowledge_miss_response(request, scenario)
     if request._knowledge_result and request._knowledge_result.hits:
         reviewed += "\n\n资料依据：\n" + "\n\n".join(hit.context_text or hit.text for hit in request._knowledge_result.hits)
     decision, topic = await _classify_blacklist(reviewed, policy, scenario.model, kind="answer_and_references")
+    request._answer_policy, request._answer_topic = decision, topic
     request._policy_check_ms += (time.perf_counter()-started)*1000
     _set_policy_decision(request, decision, topic)
     if decision == "allowed":
@@ -168,15 +171,66 @@ async def _check_generated_answer(response: dict[str, Any], request: ChatRequest
     return refused
 
 
+async def verify_delivery(request: ChatRequest, scenario: TeachingScenario) -> None:
+    """Reauthorize the selected evidence after model I/O, immediately before delivery."""
+    result = request._knowledge_result
+    if request._knowledge_decision not in {"supported", "assisted"}:
+        return
+    if result and result.hits:
+        try:
+            await run_in_threadpool(state.knowledge_store.verify_hits, result, scenario.knowledge_source_id, scenario.knowledge_scope)
+        except HTTPException as exc:
+            raise HTTPException(409, "课内资料已更改，本次回答已撤回，请重新提问。") from exc
+    policy = state.runtime_config.data.knowledge_policy
+    if policy.active and (not request._knowledge_policy or request._knowledge_policy.signature != policy.signature):
+        raise HTTPException(409, "课堂规则已更改，请重新提问。")
+    if not result or not result.hits:
+        return
+    current = state.runtime_config.get_scenario(request.scenario_id)
+    if (not current.ai_enabled or current.knowledge_scope != scenario.knowledge_scope
+            or current.knowledge_source_id != scenario.knowledge_source_id
+            or current.knowledge_strict != scenario.knowledge_strict):
+        raise HTTPException(409, "课堂范围已更改，本次回答已撤回，请重新提问。")
+
+
 async def _answer_stream(payload: dict[str, Any], request: ChatRequest, scenario: TeachingScenario, *, stream_factory=None):
     if request._knowledge_policy is None:
-        source = _with_knowledge_event((stream_factory or _stream_with_errors)(payload), request)
+        upstream = (stream_factory or _stream_with_errors)(payload)
+        if request._knowledge_result and request._knowledge_result.hits:
+            async def guarded():
+                # No snippet or derived text should leave before the final permission check.
+                parts = []
+                size = 0
+                tail = b""
+                async with aclosing(upstream):
+                    async for chunk in upstream:
+                        if chunk == b": edugate-keep-alive\n\n":
+                            continue
+                        size += len(chunk)
+                        if size > 16 * 1024 * 1024:
+                            raise HTTPException(502, "模型输出过长，请缩短问题后重试。")
+                        parts.append(chunk)
+                        tail = tail[-64:] + chunk
+                        if re.search(rb"(?m)^data:[ \t]*\[DONE\]\r?\n\r?\n", tail):
+                            break
+                _, _, done, errors = _consume_sse_events(b"".join(parts).decode("utf-8", "replace"))
+                if errors:
+                    raise HTTPException(502, "模型返回错误，未能生成完整回答。")
+                if not done:
+                    raise HTTPException(502, "模型回答中断，请重新提问。")
+                await verify_delivery(request, scenario)
+                async for chunk in _with_knowledge_event(parts, request):
+                    yield chunk
+            source = _stream_with_heartbeat(guarded())
+        else:
+            source = _with_knowledge_event(upstream, request)
     else:
         async def checked():
             # With a blacklist enabled, no answer/source text is released before
             # the complete content passes policy checks. Heartbeats remain live.
             response = await _chat_completion({**payload, "stream": False})
             response = await _check_generated_answer(response, request, scenario)
+            await verify_delivery(request, scenario)
             content = _full_response_content(response)
             if not content:
                 raise HTTPException(status_code=502, detail="模型未返回可显示的回答")
@@ -234,8 +288,6 @@ GREETING_PATTERNS = (
     "thanks",
     "thank you",
 )
-
-EXACT_GREETING_PATTERNS = {"ok", "yes", "\u597d\u7684", "\u597d", "\u55ef", "\u662f\u7684"}
 
 STRICT_GREETING_MESSAGE = (
     "\u4f60\u597d\uff0c\u6211\u5728\u3002\u4f60\u53ef\u4ee5\u56f4\u7ed5\u5f53\u524d\u8bfe\u5802\u77e5\u8bc6\u5e93\u91cc\u7684\u5185\u5bb9\u63d0\u95ee\uff1b"
@@ -345,6 +397,8 @@ async def _prepare_knowledge(request: ChatRequest, scenario: TeachingScenario) -
                 blocked = topic
             else:
                 accepted.append(hit)
+        request._filtered_sources = len(request._knowledge_result.hits) - len(accepted)
+        request._filtered_topic = blocked
         request._knowledge_result.hits = accepted
         if blocked and not accepted:
             _set_policy_decision(request, "blocked", blocked)
@@ -423,7 +477,7 @@ async def _strict_miss_decision(request: ChatRequest, scenario: TeachingScenario
     if not scenario.knowledge_source_id:
         request._knowledge_decision = "no_evidence"
         return True, False
-    if _is_light_social_message(request) or _is_knowledge_overview_question(request):
+    if _is_light_social_message(request) or _is_appreciation_message(request) or _is_knowledge_overview_question(request):
         if _is_knowledge_overview_question(request) and request._knowledge_policy:
             summary = _knowledge_source_summary(scenario.knowledge_source_id, scenario.knowledge_scope)
             started = time.perf_counter()
@@ -462,7 +516,7 @@ def _knowledge_metadata(request: ChatRequest) -> dict[str, Any]:
             "hit_count": len(result.hits), "candidate_count": result.candidate_count,
             "evidence_check_ms": request._knowledge_gate_ms,
             "policy_check_ms": round(request._policy_check_ms, 2),
-            "policy_decision": request._policy_decision,
+            "policy_decision": request._policy_decision, "filtered_count": request._filtered_sources,
             "decision": request._knowledge_decision, "revision": result.revision},
     }
 
@@ -505,19 +559,12 @@ def _is_knowledge_overview_question(request: ChatRequest) -> bool:
 
 def _is_light_social_message(request: ChatRequest) -> bool:
     text = _latest_user_text(request).strip().lower()
-    normalized = text.strip("闂備線娼уΛ妤呭磻婵犲嫭顫曢柟鐑橆殕閺??,.闂?")
-    if not normalized:
-        return True
-    if normalized in GREETING_PATTERNS:
-        return True
-    fuzzy_patterns = [pattern for pattern in GREETING_PATTERNS if pattern not in EXACT_GREETING_PATTERNS]
-    return len(normalized) <= 12 and any(pattern in normalized for pattern in fuzzy_patterns)
+    return text.strip(" ，。！？、～~!?,.\t\n") in GREETING_PATTERNS
 
 
 def _is_appreciation_message(request: ChatRequest) -> bool:
     text = _latest_user_text(request).strip().lower()
-    normalized = text.strip("闂備線娼уΛ妤呭磻婵犲嫭顫曢柟鐑橆殕閺??,.闂?")
-    return 0 < len(normalized) <= 24 and any(pattern in normalized for pattern in APPRECIATION_PATTERNS)
+    return text.strip(" ，。！？、～~!?,.\t\n") in APPRECIATION_PATTERNS
 
 
 def _knowledge_source_summary(source_id: str | None, scope: KnowledgeScope | None = None) -> str:
@@ -1059,7 +1106,7 @@ async def _stream_with_completion_log(
             accepted = content[:remaining]
             assistant_parts.append(accepted)
             assistant_length += len(accepted)
-        if observed_done:
+        if observed_done and not error_text:
             stream_done = True
             status_code = 200
             finish_reason = "done"
@@ -1145,11 +1192,14 @@ async def _stream_with_completion_log(
         raise
     else:
         flush_pending_events()
-        if stream_done:
+        if stream_done and not error_text:
             finish_reason = "done"
             status_code = 200
         elif finish_reason == "ended_without_done":
+            status_code = 502
             error_text = "Stream ended before EduGate observed [DONE]."
         write_log()
+        if finish_reason == "ended_without_done":
+            yield b'\n\nevent: error\ndata: {"status_code":502,"detail":"Stream interrupted before completion"}\n\n'
     finally:
         await iterator.aclose()

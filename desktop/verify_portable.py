@@ -178,7 +178,7 @@ def main():
         check("relocation preserves knowledge, page, policy and records", len(ca.get("/knowledge/files").json()) == 1 and len(ca.get("/admin/published-pages").json()["pages"]) == 1 and len(ca.get("/admin/classroom-records").json()["records"]) == 1 and ca.get("/config").json()["scenarios"]["default"]["system_prompt"] == "Teacher A portable lesson")
         if args.upgrade:
             with args.upgrade.open("rb") as archive:
-                response = ca.post("/admin/system/upgrade", files={"file": (args.upgrade.name, archive, "application/zip")})
+                response = ca.post("/admin/system/upgrade", files={"file": (args.upgrade.name, archive, "application/zip")}, timeout=600)
             assert response.status_code == 200, response.text
             pa.wait(timeout=120)
             ca.close()

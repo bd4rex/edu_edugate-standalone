@@ -1091,9 +1091,9 @@
     }
   </style>
   <link rel="stylesheet" href="assets/edugate-select.css" />
-  <link rel="stylesheet" href="assets/admin-settings.css?v=20261026-align3" />
+  <link rel="stylesheet" href="assets/admin-settings.css?v=250" />
   <link rel="stylesheet" href="assets/knowledge.css" />
-  <link rel="stylesheet" href="assets/admin-theme.css?v=20261026-align3" />
+  <link rel="stylesheet" href="assets/admin-theme.css?v=250" />
 </head>
 <body>
   <div class="shell">
@@ -1146,7 +1146,7 @@
               <div class="classroom-summary-strip">
                 <div class="summary-item"><span class="ui-icon icon-brain" aria-hidden="true"></span><span>AI：<strong id="current-ai-state">-</strong></span></div>
                 <div class="summary-item"><span class="ui-icon icon-cube" aria-hidden="true"></span><span>模型：<strong id="current-model">-</strong></span></div>
-                <div class="summary-item"><span class="ui-icon icon-book" aria-hidden="true"></span><span>知识库：<strong id="current-source">general</strong></span></div>
+                <div class="summary-item"><span class="ui-icon icon-book" aria-hidden="true"></span><span>知识库：<strong id="current-source">未挂载</strong></span></div>
                 <div class="summary-item"><span class="ui-icon icon-users" aria-hidden="true"></span><span>已加入：<strong id="current-student-count">0</strong> 台设备</span></div>
               </div>
               <div class="class-controls" id="class-controls" hidden>
@@ -1306,6 +1306,13 @@
               <label>学生电脑<select id="record-student-filter"><option value="all">全部电脑</option></select></label>
             </div>
             <div id="record-turn-list" role="region" aria-label="课堂记录内容" tabindex="0"></div>
+            <div id="record-pages" class="record-pages" hidden>
+              <span id="record-page-count" role="status"></span>
+              <div class="actions">
+                <button id="record-previous" class="button mini ghost" type="button">上一页</button>
+                <button id="record-next" class="button mini ghost" type="button">下一页</button>
+              </div>
+            </div>
           </section>
         </div>
       </section>
@@ -1662,7 +1669,7 @@
                   </div>
                 </div>
                 <button class="button danger" id="restore-backup" type="button">恢复并重启</button>
-                <p class="hint">备份包含账号、策略、模型密钥和知识库，可恢复到另一台 EduGate 电脑。恢复会重启服务并替换当前数据。</p>
+                <p class="hint">备份含密钥、教材、网页和课堂记录，请私密保管。恢复将替换当前数据，备份中的空资料库或空网页列表也会生效。建议先下载当前备份。</p>
               </div>
             </div>
           </details>
@@ -1672,7 +1679,7 @@
       <section class="section" id="portable-operation" role="status" aria-live="polite" tabindex="-1" hidden></section>
       <div class="footer-note">
         <span>教师控制台仅在本机自动进入；学生设备只能打开课堂页面。</span>
-        <span>v2.4.1 · 单教师便携课堂版 · 2026.10.25</span>
+        <span>v2.5.0 · 单教师便携课堂版 · 2026.12.12</span>
       </div>
     </main>
   </div>
@@ -2190,7 +2197,7 @@
     }
 
     function sourceDisplayName(sourceId) {
-      return state.sources.find((source) => source.id === sourceId)?.name || sourceId;
+      return state.sources.find((source) => source.id === sourceId)?.name || sourceId || "未挂载";
     }
 
     function updatePromptCharacterCount() {
@@ -2219,7 +2226,7 @@
       const scenario = currentScenario();
       const model = scenario?.model || "-";
       const activeModel = state.catalog.find((item) => item.id === model);
-      const source = scenario?.knowledge_source_id || "general";
+      const source = scenario?.knowledge_source_id || "";
       const aiEnabled = scenario?.ai_enabled !== false;
       el.currentAiState.textContent = aiEnabled ? "开启" : "关闭";
       el.currentAiState.style.color = aiEnabled ? "" : "var(--red)";
@@ -2251,18 +2258,22 @@
     }
 
     async function persistMountedSource(sourceId, { reload = false } = {}) {
-      if (!sourceId) return;
-      el.currentSource.textContent = sourceDisplayName(sourceId);
+      const previous = currentScenario()?.knowledge_source_id || "";
+      if (previous === sourceId) return;
+      el.sourceSelect.disabled = true;
       try {
         const updated = await request("/config/scenarios/default", {
           method: "PUT",
-          body: JSON.stringify({ knowledge_source_id: sourceId }),
+          body: JSON.stringify({ knowledge_source_id: sourceId || null }),
         });
         if (state.config) state.config.scenarios.default = updated;
         window.dispatchEvent(new Event("edugate:knowledge-data"));
         if (reload) await loadConfig();
       } catch (error) {
-        showToast(`挂载知识库失败：${error.message}`, true);
+        renderAll();
+        showToast("挂载知识库失败：" + error.message, true);
+      } finally {
+        el.sourceSelect.disabled = false;
       }
     }
 
@@ -2274,7 +2285,7 @@
       const uploadOptions = writableSources.map((source) => (
         `<option value="${escapeHtml(source.id)}">${escapeHtml(source.name)} (${escapeHtml(source.id)}) · ${source.file_count} 文件</option>`
       )).join("");
-      el.sourceSelect.innerHTML = options || `<option value="general">general</option>`;
+      el.sourceSelect.innerHTML = '<option value="">未挂载课堂资料</option>' + options;
       el.uploadSource.innerHTML = uploadOptions || `<option value="">请先创建知识库</option>`;
       el.sourceSelect.value = activeSource;
       if (writableSources.some((source) => source.id === activeSource)) {
@@ -2495,6 +2506,7 @@
 
     function renderFiles() {
       if (!state.files.length) {
+        window.dispatchEvent(new Event("edugate:knowledge-data"));
         el.fileList.innerHTML = `<div class="resource-file-empty"><span class="resource-icon-tile neutral"><span class="ui-icon icon-file-description" aria-hidden="true"></span></span><div class="row-main"><p class="row-title">暂无文件</p><div class="row-meta">上传 txt、md、pdf 等文件后，学生问答会检索这些内容。</div></div></div>`;
         return;
       }
@@ -2780,6 +2792,7 @@
 
     function renderClassroomRecordDetail() {
       const detail = state.selectedClassroomRecord;
+      document.querySelector("#record-pages").hidden = !detail?.session;
       if (!detail?.session) {
         el.recordDetailTitle.textContent = "选择一节课堂";
         el.recordDetailMeta.textContent = "选择左侧课堂后查看记录。";
@@ -2791,9 +2804,10 @@
 
       const session = detail.session;
       const turns = detail.turns || [];
-      const computerSessionIds = [...new Set(turns.map((turn) => turn.student_session_id))];
+      const devices = detail.devices || turns;
+      const computerSessionIds = [...new Set(devices.map((turn) => turn.student_session_id))];
       const computerLabels = new Map();
-      turns.forEach((turn) => {
+      devices.forEach((turn) => {
         const name = (turn.computer_name || "旧记录").trim();
         const ip = (turn.client_ip || "IP 未记录").trim();
         computerLabels.set(turn.student_session_id, `${name} · ${ip}`);
@@ -2808,18 +2822,19 @@
       el.recordDetailTitle.textContent = session.title;
       el.recordDetailMeta.textContent = `${session.teacher_display_name || session.teacher_username} · ${formatRecordTime(session.started_at)} 至 ${session.ended_at ? formatRecordTime(session.ended_at) : "当前课堂"}`;
       el.deleteRecord.hidden = false;
-      const kind = el.recordKindFilter.value;
-      const student = el.recordStudentFilter.value;
-      const visibleTurns = turns.filter((turn) => (
-        (kind === "all" || turn.kind === kind)
-        && (student === "all" || turn.student_session_id === student)
-      ));
+      const first = turns.length ? recordCursors.length * RECORD_PAGE_SIZE + 1 : 0;
+      const last = turns.length ? first + turns.length - 1 : 0;
+      document.querySelector("#record-page-count").textContent = first + "–" + last + " / 共 " + detail.total + " 条";
+      document.querySelector("#record-previous").disabled = !recordCursors.length;
+      document.querySelector("#record-next").disabled = detail.next_after_id == null;
+      const visibleTurns = turns;
+      el.recordTurnList.scrollTop = 0;
       el.recordTurnList.innerHTML = visibleTurns.length ? visibleTurns.map((turn) => {
         const turnComputerName = (turn.computer_name || "旧记录").trim();
         const turnClientIp = (turn.client_ip || "IP 未记录").trim();
         const typeLabel = turn.kind === "python" ? "Python" : "AI 对话";
         const inputLabel = turn.kind === "python" ? "提交代码" : "学生问题";
-        const outputLabel = turn.kind === "python" ? "运行输出" : "AI 回答";
+        const outputLabel = turn.kind === "python" ? "运行输出" : Number(turn.status_code) >= 400 ? "回答未完成" : "AI 回答";
         const statusClass = Number(turn.status_code) >= 400 || turn.timed_out ? "" : "green";
         const timing = turn.kind === "python" && turn.queue_wait_ms != null
           ? `${turn.latency_ms} ms（排队 ${turn.queue_wait_ms} ms）`
@@ -3028,8 +3043,19 @@
       if (el.systemView.dataset.activePanel && !["overview", "logs"].includes(el.systemView.dataset.activePanel)) return;
       state.systemStatusRefreshing = true;
       try {
-        state.systemStatus = await request("/admin/system/status");
-        await loadClassroom();
+        const panel = el.systemView.dataset.activePanel;
+        const pending = panel === "logs"
+          ? [request("/admin/logs?limit=50"), request("/admin/system/launcher-logs?limit=300")]
+          : [request("/admin/dashboard")];
+        const [system, , summary, launcher] = await Promise.all([request("/admin/system/status"), loadClassroom(), ...pending]);
+        if (!state.adminToken || state.systemActionPending) return;
+        state.systemStatus = system;
+        if (panel === "logs") {
+          state.requestLogs = summary || [];
+          state.launcherLogs = launcher.lines || [];
+        } else {
+          state.dashboard = summary;
+        }
         renderSystem();
       } catch (error) {
         console.debug("System status refresh skipped", error);
@@ -3053,15 +3079,41 @@
       if (targetId) {
         await loadClassroomRecord(targetId);
       } else {
+        ++recordRequest;
         state.selectedClassroomRecord = null;
         renderClassroomRecordDetail();
       }
     }
 
-    async function loadClassroomRecord(recordId) {
-      state.selectedClassroomRecord = await request(`/admin/classroom-records/${encodeURIComponent(recordId)}?limit=2000`);
-      renderClassroomRecords();
-      renderClassroomRecordDetail();
+    const RECORD_PAGE_SIZE = 100;
+    let recordCursors = [], recordRequest = 0;
+    async function loadClassroomRecord(recordId, cursors = []) {
+      const serial = ++recordRequest;
+      const same = recordId === state.selectedClassroomRecord?.session?.id;
+      const params = new URLSearchParams({limit: RECORD_PAGE_SIZE, after_id: cursors.at(-1) || 0});
+      if (el.recordKindFilter.value !== "all") params.set("kind", el.recordKindFilter.value);
+      const device = same ? el.recordStudentFilter.value : "all";
+      if (device && device !== "all") params.set("student_session_id", device);
+      try {
+        const detail = await request("/admin/classroom-records/" + encodeURIComponent(recordId) + "?" + params);
+        if (serial !== recordRequest || !state.adminToken) return;
+        if (!same) el.recordStudentFilter.value = "all";
+        recordCursors = cursors;
+        state.selectedClassroomRecord = detail;
+        renderClassroomRecords();
+        renderClassroomRecordDetail();
+      } catch (error) {
+        if (serial === recordRequest) showToast("读取课堂记录失败：" + error.message, true);
+      }
+    }
+
+    function pageRecords(direction = 0) {
+      const detail = state.selectedClassroomRecord;
+      if (!detail?.session) return;
+      if (direction > 0 && detail.next_after_id == null) return;
+      const cursors = direction > 0 ? [...recordCursors, detail.next_after_id]
+        : direction < 0 ? recordCursors.slice(0, -1) : [];
+      loadClassroomRecord(detail.session.id, cursors);
     }
 
     async function deleteSelectedClassroomRecord() {
@@ -3249,7 +3301,7 @@
     async function saveScenario() {
       if (state.strategySaving) return;
       const draft = strategyDraft();
-      const payload = { ...draft, knowledge_source_id: el.sourceSelect.value || "general" };
+      const payload = { ...draft };
       if (payload.max_tokens === null) delete payload.max_tokens;
       state.strategySaving = true;
       renderStrategySaveState();
@@ -3335,7 +3387,10 @@
         const result = await request(`/knowledge/sources/${encodeURIComponent(sourceId)}/scan`, { method: "POST" });
         await Promise.all([loadSources(), loadFiles()]);
         const summary = `扫描完成：新增 ${result.added}，更新 ${result.updated}，移除 ${result.removed}，未变化 ${result.unchanged}`;
-        if (result.errors?.length) {
+        if (result.review_required) {
+          showToast(summary + "。另有 " + result.review_required + " 份资料暂设为仅教师参考，请核对资料属性。" +
+            (result.errors?.length ? " 处理失败 " + result.errors.length + " 份。" : ""), true);
+        } else if (result.errors?.length) {
           showToast(`${summary}；${result.errors.length} 个文件失败：${result.errors.slice(0, 3).join("；")}`, true);
         } else {
           showToast(summary);
@@ -3775,12 +3830,13 @@
       const body = new FormData();
       body.append("file", file);
       try {
-        showToast("正在上传并校验升级包，请稍候。");
+        button.textContent = "正在上传和校验，请勿拔盘…";
         const result = await request("/admin/system/upgrade", { method: "POST", body, json: false });
         showPortableOperation(`已校验版本 ${result.version}。正在保存课堂并升级程序，完成后将重新打开控制台。请勿拔出 U 盘。`);
       } catch (error) {
         button.disabled = false;
-        showToast(`升级未开始：${error.message}`, true);
+        button.textContent = "校验并升级程序";
+        showToast(`未收到升级确认，请先查看程序状态：${error.message}`, true);
       }
     }
 
@@ -3895,7 +3951,10 @@
     async function downloadBackup() {
       try {
         const response = await fetch(api("/admin/system/backup"), { headers: authHeaders(false) });
-        if (!response.ok) throw new Error(await response.text());
+        if (!response.ok) {
+          const problem = await response.json().catch(() => ({}));
+          throw new Error(problem.detail || "请检查磁盘空间和运行日志。");
+        }
         const blob = await response.blob();
         const disposition = response.headers.get("Content-Disposition") || "";
         const match = disposition.match(/filename="?([^";]+)"?/i);
@@ -3916,13 +3975,12 @@
         showToast("请选择 EduGate 备份 ZIP。", true);
         return;
       }
-      if (!confirm("恢复会替换当前账号、策略和知识库并立即重启。确定继续吗？")) return;
+      if (!confirm("恢复会重启并替换账号、密钥、配置、课堂记录、教材和网页。备份中没有的教材和网页将从当前课堂移除。确定继续吗？")) return;
       const form = new FormData();
       form.append("file", file);
       try {
         await request("/admin/system/restore", { method: "POST", body: form, json: false });
-        setStatus("恢复并重启中");
-        showToast("备份已验证，EduGate 正在恢复并重启。 ");
+        showPortableOperation("备份已验证，正在保存并重启。恢复前的数据会保存在本机，请等待控制台重新打开。");
       } catch (error) {
         showToast(`恢复失败：${error.message}`, true);
       }
@@ -4016,8 +4074,10 @@
     document.querySelector("#download-backup").addEventListener("click", downloadBackup);
     document.querySelector("#restore-backup").addEventListener("click", restoreBackup);
     el.deleteRecord.addEventListener("click", deleteSelectedClassroomRecord);
-    el.recordKindFilter.addEventListener("change", renderClassroomRecordDetail);
-    el.recordStudentFilter.addEventListener("change", renderClassroomRecordDetail);
+    el.recordKindFilter.addEventListener("change", () => pageRecords());
+    el.recordStudentFilter.addEventListener("change", () => pageRecords());
+    document.querySelector("#record-next").addEventListener("click", () => pageRecords(1));
+    document.querySelector("#record-previous").addEventListener("click", () => pageRecords(-1));
     document.querySelector("#upload-file").addEventListener("click", uploadFile);
     el.knowledgeFileTrigger.addEventListener("click", () => el.knowledgeFile.click());
     el.restoreBackupFileTrigger.addEventListener("click", () => el.restoreBackupFile.click());
@@ -4069,6 +4129,7 @@
       el.recordsView.hidden = name !== "records";
       el.settingsView.hidden = name !== "settings";
       el.systemView.hidden = name !== "system";
+      if (name === "system") refreshSystemStatus();
       if (name === "records") loadClassroomRecords().catch((error) => showToast(`加载课堂记录失败：${error.message}`, true));
       window.dispatchEvent(new CustomEvent("edugate:tab-change", { detail: name }));
       window.scrollTo({ top: 0 });
@@ -4145,8 +4206,9 @@
     };
     window.addEventListener("DOMContentLoaded", boot, { once: true });
   </script>
-  <script src="assets/edugate-select.js"></script>
-  <script src="assets/admin-workspaces.js?v=20261026-align3"></script>
-  <script src="assets/knowledge-admin.js?v=20261026-align3"></script>
+  <script src="assets/edugate-client.js?v=250"></script>
+  <script src="assets/edugate-select.js?v=250"></script>
+  <script src="assets/admin-workspaces.js?v=250"></script>
+  <script src="assets/knowledge-admin.js?v=250"></script>
 </body>
 </html>

@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -459,7 +460,8 @@ class BusinessDB:
             return
         self.flush_writes()
         with self._connect() as conn:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise RuntimeError("课堂记录数据库仍被占用，无法确认保存。")
 
     def authenticate_teacher(self, username: str, password: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -774,6 +776,9 @@ class BusinessDB:
         *,
         teacher_username: str | None,
         limit: int = 1000,
+        after_id: int = 0,
+        kind: str | None = None,
+        student_session_id: str | None = None,
     ) -> dict[str, Any] | None:
         self.flush_writes()
         where = "r.id = ?"
@@ -794,20 +799,37 @@ class BusinessDB:
             ).fetchone()
             if session is None:
                 return None
+            filters = ["classroom_run_id = ?"]
+            values = [run_id]
+            for column, value in (("kind", kind), ("student_session_id", student_session_id)):
+                if value:
+                    filters.append(f"{column} = ?")
+                    values.append(value)
+            criteria = " AND ".join(filters)
+            total = conn.execute(f"SELECT COUNT(*) FROM classroom_turns WHERE {criteria}", values).fetchone()[0]
+            devices = conn.execute(
+                """SELECT student_session_id, computer_name, client_ip FROM classroom_turns
+                   WHERE id IN (SELECT MAX(id) FROM classroom_turns WHERE classroom_run_id = ?
+                                GROUP BY student_session_id) ORDER BY computer_name, client_ip""", (run_id,),
+            ).fetchall()
+            size = min(max(limit, 1), 5000)
             turns = conn.execute(
-                """
+                f"""
                 SELECT id, student_session_id, computer_name, client_ip, kind, input_content, output_content,
                        status_code, latency_ms, queue_wait_ms, timed_out, created_at
                 FROM classroom_turns
-                WHERE classroom_run_id = ?
+                WHERE {criteria} AND id > ?
                 ORDER BY id ASC
                 LIMIT ?
                 """,
-                (run_id, min(max(limit, 1), 5000)),
+                (*values, max(after_id, 0), size + 1),
             ).fetchall()
         return {
             "session": _json_ready(session),
-            "turns": [_json_ready(row) for row in turns],
+            "turns": [_json_ready(row) for row in turns[:size]],
+            "devices": [_json_ready(row) for row in devices],
+            "total": total,
+            "next_after_id": turns[size - 1]["id"] if len(turns) > size else None,
         }
 
     def delete_classroom_record(
@@ -1019,12 +1041,14 @@ class BusinessDB:
             ).fetchone()
         return {"database_enabled": True, **_json_ready(row or {})}
 
+    @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(self.sqlite_path, timeout=10)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 10000")
-        return conn
+        # The SQLite transaction context does not release Windows file handles.
+        with closing(sqlite3.connect(self.sqlite_path, timeout=10)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 10000")
+            yield conn
 
     @staticmethod
     def _teacher_row(conn: sqlite3.Connection, username: str) -> sqlite3.Row | None:

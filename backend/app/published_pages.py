@@ -16,6 +16,8 @@ from typing import Any
 
 from fastapi import HTTPException, status
 
+from app.portable import write_json
+
 
 PAGE_ID_PATTERN = re.compile(r"page-[a-f0-9]{16}")
 ALLOWED_ASSET_SUFFIXES = {
@@ -182,13 +184,7 @@ class PublishedPageStore:
 
     def _save_index_locked(self, payload: dict[str, Any]) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        temp = self.index_path.with_suffix(".tmp")
-        serialized = json.dumps(payload, ensure_ascii=False, indent=2)
-        with temp.open("w", encoding="utf-8") as handle:
-            handle.write(serialized)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, self.index_path)
+        write_json(self.index_path, payload)
 
     def _extract_zip(self, content: bytes, staging: Path) -> None:
         try:

@@ -93,6 +93,11 @@ class _ProviderHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
         self.end_headers()
+        if payload["messages"][-1]["content"] == "simulate-no-done":
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"unfinished fragment"}}]}\n\n')
+            self.wfile.flush()
+            self.close_connection = True
+            return
         events = [
             {"choices": [{"delta": {"content": "E2E simulated "}}]},
             {"choices": [{"delta": {"content": "classroom answer"}}]},
@@ -633,8 +638,8 @@ def test_knowledge_upload_scope_citations_and_class_end_in_browser(live_classroo
             teacher.once("dialog", lambda dialog: dialog.accept())
             teacher.locator("#end-class").click()
             expect(teacher.locator("#classroom-state")).to_contain_text("已暂停")
-            student.locator(".knowledge-sources button").first.click()
-            expect(student.locator(".knowledge-citation-text")).to_contain_text("无法查看依据")
+            expect(student.locator("#classroomGate")).to_be_visible(timeout=15000)
+            expect(student.locator(".knowledge-sources button")).to_have_count(0)
             student.reload()
             expect(student.locator("#classroomGate")).to_be_visible(timeout=15000)
             assert errors == []
@@ -674,5 +679,124 @@ def test_teacher_full_trial_followup_reset_and_record_isolation(live_classroom: 
             teacher.locator('[data-tab="records"]').click()
             expect(teacher.locator("#record-summary strong").nth(2)).to_have_text("0")
             assert errors == []
+        finally:
+            browser.close()
+
+
+def test_demo_isolation_stream_failure_and_live_logs(live_classroom: str) -> None:
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            teacher = browser.new_page()
+            distributed = _login_and_start_class(teacher, live_classroom)
+            entry = live_classroom + "/student.html#" + urlsplit(distributed).fragment
+            ctx = browser.new_context()
+            student = ctx.new_page()
+            student.goto(entry)
+            expect(student.locator("#sendBtn")).to_be_enabled()
+            previous = "first-lesson-example"
+            student.locator("#chatInput").fill(previous)
+            student.locator("#sendBtn").click()
+            expect(student.locator("#statusBar")).to_contain_text("回答完成", timeout=15000)
+            student.reload()
+            expect(student.locator("#chatHistory")).to_contain_text(previous)
+            teacher.once("dialog", lambda dialog: dialog.accept())
+            teacher.locator("#end-class").click()
+            expect(teacher.locator("#classroom-state")).to_have_text("已暂停")
+            teacher.locator("#start-class").click()
+            expect(teacher.locator("#classroom-state")).to_have_text("已开放")
+            expect(student.locator("#rejoinBtn")).to_be_visible(timeout=15000)
+            expect(student.locator("#chatHistory")).not_to_contain_text(previous)
+            student.locator("#rejoinBtn").click()
+            expect(student.locator("#statusBar")).to_contain_text("课堂已连接")
+            expect(student.locator("#chatHistory")).not_to_contain_text(previous)
+            student.close()
+            student = ctx.new_page()
+            student.goto(entry)
+            expect(student.locator("#sendBtn")).to_be_enabled()
+            expect(student.locator("#chatHistory")).not_to_contain_text(previous)
+            requests = []
+            student.on("request", lambda req: requests.append(req.post_data_json)
+                       if urlsplit(req.url).path in {"/chat", "/chat/stream"} else None)
+            student.locator("#chatInput").fill("simulate-no-done")
+            student.locator("#sendBtn").click()
+            expect(student.locator("#statusBar")).to_contain_text("回答未完成", timeout=15000)
+            expect(student.locator("#chatInput")).to_have_value("simulate-no-done")
+            assert len(requests) == 1
+            student.locator("#chatInput").fill("new-lesson")
+            student.locator("#sendBtn").click()
+            expect(student.locator("#statusBar")).to_contain_text("回答完成")
+            assert requests[-1]["messages"] == [{"role":"user","content":"new-lesson"}]
+            teacher.get_by_role("tab", name="系统", exact=True).click()
+            expect(teacher.locator("#dashboard-metrics strong").first).to_have_text("3", timeout=10000)
+            teacher.get_by_role("tab", name="运行日志", exact=True).click()
+            expect(teacher.locator("#request-log-list")).to_contain_text("502", timeout=10000)
+            teacher.get_by_role("tab", name="记录", exact=True).click()
+            expect(teacher.locator("#record-turn-list")).to_contain_text("回答未完成")
+        finally:
+            browser.close()
+
+
+def test_six_round_parity_and_no_implicit_source(live_classroom: str) -> None:
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            teacher = browser.new_page()
+            url = _login_and_start_class(teacher, live_classroom)
+            expect(teacher.locator("#current-source")).to_have_text("未挂载")
+            teacher.locator("#system-prompt").fill("请先给我提示")
+            with teacher.expect_response(lambda r: r.url.endswith("/config/scenarios/default")) as saved:
+                teacher.locator("#save-scenario").click()
+            assert saved.value.json()["knowledge_source_id"] is None
+            expect(teacher.locator("#strategy-save-state")).to_have_text("已保存")
+            teacher.get_by_role("tab", name="资源", exact=True).click()
+            teacher.get_by_role("tab", name="黑名单与试问", exact=True).click()
+            student = browser.new_page()
+            student.goto(live_classroom + "/student.html#" + urlsplit(url).fragment)
+            for number in range(1,7):
+                text = f"round {number}"
+                teacher.locator("#knowledge-question").fill(text)
+                with teacher.expect_request(lambda r: r.url.endswith("/admin/classroom/trial")) as trial:
+                    teacher.locator("#knowledge-search").click()
+                expect(teacher.locator(".trial-conversation-turn")).to_have_count(number, timeout=15000)
+                student.locator("#chatInput").fill(text)
+                with student.expect_request(lambda r: r.url.endswith("/chat/stream")) as demo:
+                    student.locator("#sendBtn").click()
+                expect(student.locator("#sendBtn")).to_be_enabled(timeout=15000)
+                actual = demo.value.post_data_json["messages"]
+                assert actual == trial.value.post_data_json["messages"]
+                assert len(actual) == min(2 * number - 1, 10)
+        finally:
+            browser.close()
+
+
+def test_expired_file_selection_requires_explicit_choice(live_classroom: str) -> None:
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            teacher = browser.new_page()
+            _login_and_start_class(teacher, live_classroom)
+            teacher.get_by_role("tab", name="资源", exact=True).click()
+            for name in ["chapter-A.md", "chapter-B.md"]:
+                teacher.locator("#knowledge-file").set_input_files({
+                    "name":name, "mimeType":"text/markdown", "buffer":name.encode(),
+                })
+                teacher.locator("#upload-file").click()
+                expect(teacher.locator("#file-list")).to_contain_text(name, timeout=30000)
+            teacher.get_by_role("tab", name="课堂范围", exact=True).click()
+            teacher.locator("#knowledge-scope-files label").filter(has_text="chapter-A").locator("input").check()
+            teacher.locator("#knowledge-save-scope").click()
+            expect(teacher.locator("#knowledge-scope-state")).to_have_text("已应用")
+            teacher.get_by_role("tab", name="资料管理", exact=True).click()
+            teacher.once("dialog", lambda dialog: dialog.accept())
+            teacher.locator(".resource-file-row").filter(has_text="chapter-A").get_by_role("button", name="删除").click()
+            expect(teacher.locator("#file-list")).not_to_contain_text("chapter-A")
+            teacher.get_by_role("tab", name="课堂范围", exact=True).click()
+            expect(teacher.locator("#knowledge-file-selection")).to_contain_text("失效")
+            expect(teacher.locator("#knowledge-save-scope")).to_be_disabled()
+            teacher.locator("#knowledge-clear-files").click()
+            with teacher.expect_response(lambda r: r.url.endswith("/config/scenarios/default")) as response:
+                teacher.locator("#knowledge-save-scope").click()
+            assert response.value.json()["knowledge_scope"]["file_ids"] == []
         finally:
             browser.close()

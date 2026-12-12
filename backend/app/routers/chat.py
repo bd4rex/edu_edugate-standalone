@@ -33,7 +33,7 @@ from app.core import (
 from app.schemas import ChatRequest, ClientMessage, V1ChatCompletionRequest
 from app.security import StudentIdentity
 from app.classroom_tasks import run_in_classroom
-from app.chat_service import _knowledge_metadata, _with_knowledge_event, _check_generated_answer, _answer_stream, _full_response_content
+from app.chat_service import _knowledge_metadata, _with_knowledge_event, _check_generated_answer, _answer_stream, _full_response_content, verify_delivery
 
 router = APIRouter()
 
@@ -80,7 +80,10 @@ async def _chat(
         should_block, strict_topic_related = await _strict_miss_decision(request, scenario)
         if diagnostics is not None:
             diagnostics.update(
-                question_policy=request._policy_decision, question_topic=request._policy_topic,
+                question_policy=request._question_policy, question_topic=request._question_topic,
+                filtered_sources=request._filtered_sources, filtered_topic=request._filtered_topic,
+                retrieval_performed=request._knowledge_result is not None,
+                accepted_sources=len(request._knowledge_result.hits) if request._knowledge_result else 0,
                 retrieval_decision=request._knowledge_decision, generation_requested=not should_block,
                 answer_policy_checked=bool(not should_block and request._knowledge_policy and request._knowledge_policy.active),
             )
@@ -96,10 +99,11 @@ async def _chat(
             )
         response = await _check_generated_answer(response, request, scenario)
         if diagnostics is not None:
-            diagnostics.update(answer_policy=request._policy_decision, answer_topic=request._policy_topic,
+            diagnostics.update(answer_policy=request._answer_policy, answer_topic=request._answer_topic,
                                final_decision=request._knowledge_decision)
         if metadata := _knowledge_metadata(request):
             response["edugate_knowledge"] = metadata
+        await verify_delivery(request, scenario)
         await _trace_chat_result(
             route=route,
             request=request,
@@ -110,6 +114,7 @@ async def _chat(
             status_code=200,
             latency_ms=now_ms(start),
         )
+        await verify_delivery(request, scenario)
         _record_classroom_turn(
             teacher_id=teacher_id,
             student=student,
@@ -292,6 +297,7 @@ async def v1_chat_completions(request: V1ChatCompletionRequest):
         response = _normalize_v1_response(response, public_model_id)
         if metadata := _knowledge_metadata(chat_request):
             response["edugate_knowledge"] = metadata
+        await verify_delivery(chat_request, scenario)
         await _trace_chat_result(
             route="/v1/chat/completions",
             request=chat_request,
@@ -302,6 +308,7 @@ async def v1_chat_completions(request: V1ChatCompletionRequest):
             status_code=200,
             latency_ms=now_ms(start),
         )
+        await verify_delivery(chat_request, scenario)
         return response
     except httpx.HTTPStatusError as error:
         await _trace_chat_result(

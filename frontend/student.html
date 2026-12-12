@@ -444,6 +444,7 @@
     <section class="card classroom-gate-card" id="classroomGateCard">
       <h1>正在验证 Demo 课堂</h1>
       <p id="classroomGateMessage">只有教师开始课堂后，内置 Demo 测试页才会开放。</p>
+      <button id="rejoinBtn" class="btn btn-primary" hidden>重新加入课堂</button>
     </section>
   </main>
   <div class="page" id="demoApp" hidden>
@@ -589,7 +590,7 @@
           </div>
 
           <div class="hint">
-            页面会在本地保留最近几轮对话，并只发送最近 10 条 messages，避免上下文过长。
+            本标签页仅保留当前课次的对话，每次发送最近 10 条消息。
           </div>
         </div>
       </aside>
@@ -608,7 +609,7 @@ for i in range(3):
     </section>
   </div>
 
-  <script src="assets/edugate-client.js"></script>
+  <script src="assets/edugate-client.js?v=250"></script>
   <script>
     /*
       ============================================
@@ -625,15 +626,12 @@ for i in range(3):
 
     const BACKEND_BASE_URL = defaultBackendBaseUrl();
     const JOIN_URL = `${BACKEND_BASE_URL}/classroom/join`;
-    const STREAM_URL = `${BACKEND_BASE_URL}/chat/stream`;
-    const FALLBACK_URL = `${BACKEND_BASE_URL}/chat`;
     const SCENARIO_ID = "default";
     const URL_PARAMS = new URLSearchParams(
       window.location.hash ? window.location.hash.slice(1) : window.location.search
     );
     const CLASS_TOKEN = URL_PARAMS.get("class_token") || "";
 
-    const MAX_MESSAGES_TO_SEND = 10;
     const MAX_MESSAGES_TO_STORE = 50;
     const DEFAULT_MESSAGES = [
       {
@@ -652,32 +650,39 @@ for i in range(3):
     }
 
     const CLASSROOM_STORAGE_SCOPE = [SCENARIO_ID, tokenFingerprint(CLASS_TOKEN)].join(":");
-    const HISTORY_STORAGE_KEY = `edugate-student-history:v1:${CLASSROOM_STORAGE_SCOPE}`;
+    const HISTORY_STORAGE_KEY = "edugate-student-history:v2";
+    let lessonScope = "";
+    try {
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith("edugate-student-history:v1:")) localStorage.removeItem(key);
+      }
+    } catch {}
     const SESSION_STORAGE_KEY = `edugate-student-session:v1:${CLASSROOM_STORAGE_SCOPE}`;
     const DEVICE_ID_STORAGE_KEY = "edugate-student-device-id:v1";
 
     function loadStoredMessages() {
       try {
-        const stored = JSON.parse(localStorage.getItem(HISTORY_STORAGE_KEY) || "[]");
-        if (!Array.isArray(stored)) return [...DEFAULT_MESSAGES];
+        const saved = JSON.parse(sessionStorage.getItem(HISTORY_STORAGE_KEY) || "null");
+        const stored = lessonScope && saved?.scope === lessonScope ? saved.messages : [];
+        if (!Array.isArray(stored)) return [];
         const valid = stored.filter((message) =>
           message &&
           (message.role === "user" || message.role === "assistant") &&
           typeof message.content === "string" &&
           message.content.trim()
         );
-        return valid.length ? valid.slice(-MAX_MESSAGES_TO_STORE) : [...DEFAULT_MESSAGES];
+        return valid.length ? valid.slice(-MAX_MESSAGES_TO_STORE) : [];
       } catch {
-        return [...DEFAULT_MESSAGES];
+        return [];
       }
     }
 
     function saveStoredMessages() {
       try {
-        localStorage.setItem(
-          HISTORY_STORAGE_KEY,
-          JSON.stringify(messages.slice(-MAX_MESSAGES_TO_STORE))
-        );
+        if (!lessonScope) return;
+        sessionStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify({
+          scope: lessonScope, messages: messages.slice(-MAX_MESSAGES_TO_STORE)
+        }));
       } catch {}
     }
 
@@ -709,7 +714,7 @@ for i in range(3):
       }
     }
 
-    let messages = loadStoredMessages();
+    let messages = [];
     let studentToken = loadStoredStudentToken();
     const deviceId = loadOrCreateDeviceId();
     let classroomReady = false;
@@ -724,7 +729,7 @@ for i in range(3):
       runPythonButton.disabled = true;
       stopPythonButton.disabled = false;
       pythonOutput.textContent = "正在加载浏览器 Python……\n";
-      const client = new EduGateClient({baseUrl: BACKEND_BASE_URL, classToken: CLASS_TOKEN, studentToken, deviceId});
+      const client = classroomClient();
       try {
         let hasOutput = false;
         const result = await client.runPython(document.querySelector("#pythonCode").value, {
@@ -738,8 +743,6 @@ for i in range(3):
       } catch (error) {
         pythonOutput.textContent += error.name === "AbortError" ? "\n已停止运行。" : `\n运行失败：${error.message}`;
       } finally {
-        studentToken = client.studentToken;
-        saveStoredStudentToken(studentToken);
         pythonController = null;
         runPythonButton.disabled = false;
         stopPythonButton.disabled = true;
@@ -762,6 +765,7 @@ for i in range(3):
 
     function showClassroomGate(message, isError = false) {
       classroomGateEl.hidden = false;
+      document.querySelector("#rejoinBtn").hidden = !isError || !CLASS_TOKEN;
       demoAppEl.hidden = true;
       classroomGateMessageEl.textContent = message;
       classroomGateCardEl.classList.toggle("error", isError);
@@ -782,7 +786,7 @@ for i in range(3):
 
     function renderMessages() {
       chatHistoryEl.innerHTML = "";
-      messages.forEach((msg) => {
+      [...DEFAULT_MESSAGES, ...messages].forEach((msg) => {
         const wrapper = document.createElement("div");
         wrapper.className = "msg " + (msg.role === "user" ? "msg-student" : "msg-ai");
 
@@ -866,36 +870,52 @@ for i in range(3):
       sendBtnEl.textContent = isGenerating ? "AI 正在生成……" : "发送问题";
     }
 
-    function getRecentMessages() {
-      return messages.slice(-MAX_MESSAGES_TO_SEND).map(({role, content}) => ({role, content}));
+    function classroomClient() {
+      return new EduGateClient({baseUrl: BACKEND_BASE_URL, classToken: CLASS_TOKEN,
+        studentToken, deviceId, renewSession: false});
     }
 
-    function buildPayload() {
-      return { messages: getRecentMessages(), scenario_id: SCENARIO_ID };
+    function clearLesson() {
+      classroomReady = false;
+      activeController?.abort();
+      pythonController?.abort();
+      studentToken = lessonScope = "";
+      saveStoredStudentToken("");
+      try { sessionStorage.removeItem(HISTORY_STORAGE_KEY); } catch {}
+      messages = [];
+      chatInputEl.value = thinkingAreaEl.value = "";
+      const code = document.querySelector("#pythonCode");
+      code.value = code.defaultValue;
+      pythonOutput.textContent = "等待运行。";
+      renderMessages();
+      setGeneratingState(false);
+      showClassroomGate("课堂尚未开始或已经结束，请等待教师开始课堂。", true);
     }
 
-    function extractAssistantTextFromJson(dataObj) {
-      if (dataObj && Array.isArray(dataObj.choices) && dataObj.choices[0]) {
-        const choice = dataObj.choices[0];
-
-        if (choice.delta && typeof choice.delta.content === "string") {
-          return choice.delta.content;
-        }
-
-        if (choice.message && typeof choice.message.content === "string") {
-          return choice.message.content;
-        }
-
-        if (typeof choice.text === "string") {
-          return choice.text;
-        }
+    async function checkLesson() {
+      if (!classroomReady) return false;
+      const token = studentToken;
+      try {
+        const response = await fetch(BACKEND_BASE_URL + "/classroom/session", {
+          headers: {"X-Student-Token": token}, cache: "no-store", signal: AbortSignal.timeout(6000)
+        });
+        if (token !== studentToken) return false;
+        if ([401,403].includes(response.status)) { clearLesson(); return false; }
+        if (!response.ok) throw new Error();
+        const info = await response.json();
+        if (token !== studentToken) return false;
+        if (scopeFor(info) !== lessonScope) { clearLesson(); return false; }
+        if (demoAppEl.hidden && !document.hidden) openDemoClassroom();
+        return true;
+      } catch {
+        if (token === studentToken) showClassroomGate("正在重新确认本次课堂，请检查网络连接。");
+        return false;
       }
+    }
 
-      if (typeof dataObj.content === "string") return dataObj.content;
-      if (typeof dataObj.reply === "string") return dataObj.reply;
-      if (typeof dataObj.output === "string") return dataObj.output;
-
-      return "";
+    function scopeFor(info) {
+      if (!info.instance_id || !info.classroom_id || !info.student_session_id) throw new Error("课堂标识不完整，请更新学生页。");
+      return [info.instance_id, info.classroom_id, info.student_session_id].join(":");
     }
 
     function classroomHeaders(extra = {}) {
@@ -922,6 +942,10 @@ for i in range(3):
         throw new Error(message);
       }
       const data = await response.json();
+      lessonScope = scopeFor(data);
+      messages = studentToken && studentToken === data.student_token ? loadStoredMessages() : [];
+      saveStoredMessages();
+      renderMessages();
       studentToken = data.student_token || "";
       if (!studentToken) throw new Error("教师端没有返回学生会话令牌。");
       saveStoredStudentToken(studentToken);
@@ -929,201 +953,50 @@ for i in range(3):
       setGeneratingState(false);
     }
 
-    async function sendWithFallback(signal) {
-      const payload = buildPayload();
-
-      const resp = await fetch(FALLBACK_URL, {
-        method: "POST",
-        headers: classroomHeaders({
-          "Content-Type": "application/json"
-        }),
-        signal,
-        body: JSON.stringify(payload)
-      });
-
-      if (!resp.ok) {
-        throw new Error("普通接口请求失败，HTTP 状态码：" + resp.status);
-      }
-
-      const data = await resp.json();
-      const text = extractAssistantTextFromJson(data);
-
-      if (!text) {
-        throw new Error("普通接口返回成功，但没有解析到 AI 回复内容。");
-      }
-
-      return {text, sources: data.edugate_knowledge?.sources || []};
-    }
-
     async function sendMessage(userText) {
       const cleanText = (userText || "").trim();
-      if (!cleanText) {
-        setStatus("请输入问题后再发送。", "warn");
-        return;
-      }
-
-      messages.push({
-        role: "user",
-        content: cleanText
-      });
-      saveStoredMessages();
-
-      renderMessages();
-      chatInputEl.value = "";
+      if (!cleanText) return setStatus("请输入问题后再发送。", "warn");
+      if (!classroomReady || activeController) return;
+      const controller = new AbortController();
+      activeController = controller;
+      const scope = lessonScope;
+      const question = {role:"user", content:cleanText};
       setGeneratingState(true);
-      setStatus("正在连接流式接口并等待 AI 返回……", "warn");
-
+      chatInputEl.value = "";
+      setStatus("正在等待 AI 回答…", "warn");
+      messages.push(question);
+      renderMessages();
       const tempBubble = appendTemporaryAssistantMessage("");
-      let fullAssistantReply = "";
-      let knowledgeSources = [];
-      activeController = new AbortController();
-
+      let fullAssistantReply = "", sources = [];
       try {
-        const payload = buildPayload();
-
-        const response = await fetch(STREAM_URL, {
-          method: "POST",
-          headers: classroomHeaders({
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream"
-          }),
-          signal: activeController.signal,
-          body: JSON.stringify(payload)
-        });
-
-        if (!response.ok) {
-          throw new Error("流式接口请求失败，HTTP 状态码：" + response.status);
+        const client = classroomClient();
+        for await (const text of client.streamText(EduGateClient.classroomMessages(messages), {
+          signal: controller.signal, onKnowledge: data => { sources = data.sources || []; }
+        })) {
+          if (scope !== lessonScope) return;
+          fullAssistantReply += text;
+          tempBubble.textContent = fullAssistantReply;
+          chatHistoryEl.scrollTop = chatHistoryEl.scrollHeight;
         }
-
-        if (!response.body) {
-          throw new Error("浏览器不支持 ReadableStream，无法读取流式响应。");
-        }
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder("utf-8");
-        let buffer = "";
-        let streamEnded = false;
-        let currentEventType = "message";
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-
-          while (true) {
-            const boundary = buffer.match(/\r?\n\r?\n/);
-            if (!boundary) break;
-            const boundaryIndex = boundary.index;
-            const rawEventBlock = buffer.slice(0, boundaryIndex);
-            buffer = buffer.slice(boundaryIndex + boundary[0].length);
-
-            const lines = rawEventBlock.split(/\r?\n/);
-            let dataLines = [];
-            currentEventType = "message";
-
-            for (const line of lines) {
-              if (line.startsWith("event:")) {
-                currentEventType = line.slice(6).trim();
-              } else if (line.startsWith("data:")) {
-                dataLines.push(line.slice(5).trim());
-              }
-            }
-
-            const dataText = dataLines.join("\n").trim();
-            if (!dataText) continue;
-
-            if (dataText === "[DONE]") {
-              streamEnded = true;
-              break;
-            }
-
-            if (currentEventType === "error") {
-              let errorMsg = dataText;
-              try {
-                const errObj = JSON.parse(dataText);
-                errorMsg =
-                  errObj.message ||
-                  errObj.error ||
-                  JSON.stringify(errObj, null, 2);
-              } catch (e) {}
-              throw new Error("后端返回错误事件：" + errorMsg);
-            }
-
-            try {
-              const json = JSON.parse(dataText);
-              if (json.edugate_knowledge) knowledgeSources = json.edugate_knowledge.sources || [];
-              const deltaText = extractAssistantTextFromJson(json);
-              if (deltaText) {
-                fullAssistantReply += deltaText;
-                tempBubble.textContent = fullAssistantReply;
-                chatHistoryEl.scrollTop = chatHistoryEl.scrollHeight;
-              }
-            } catch (err) {
-              fullAssistantReply += dataText;
-              tempBubble.textContent = fullAssistantReply;
-              chatHistoryEl.scrollTop = chatHistoryEl.scrollHeight;
-            }
-          }
-
-          if (streamEnded) break;
-        }
-
-        if (!fullAssistantReply.trim()) {
-          throw new Error("流式接口已返回，但没有解析到有效内容。");
-        }
-
-        messages.push({
-          role: "assistant",
-          content: fullAssistantReply,
-          sources: knowledgeSources
-        });
+        if (scope !== lessonScope) return;
+        if (!fullAssistantReply.trim()) throw new Error("未收到可显示的回答。");
+        messages.push({role:"assistant", content:fullAssistantReply, sources});
+        messages = messages.slice(-MAX_MESSAGES_TO_STORE);
         saveStoredMessages();
-
         renderMessages();
-        setStatus("回答完成，已加入本地对话历史。", "ok");
-      } catch (streamErr) {
-        if (streamErr.name === "AbortError") {
-          renderMessages();
-          setStatus("已停止本次生成。", "warn");
-          return;
-        }
-        console.error("流式请求失败：", streamErr);
-        setStatus(
-          "流式接口失败，正在尝试普通接口……",
-          "warn"
-        );
-
-        try {
-          const fallbackText = await sendWithFallback(activeController.signal);
-
-          messages.push({
-            role: "assistant",
-            content: fallbackText.text,
-            sources: fallbackText.sources
-          });
-          saveStoredMessages();
-
-          renderMessages();
-          setStatus("流式失败，已自动使用普通接口完成回复。", "warn");
-        } catch (fallbackErr) {
-          if (fallbackErr.name === "AbortError") {
-            renderMessages();
-            setStatus("已停止本次生成。", "warn");
-            return;
-          }
-          console.error("普通接口也失败：", fallbackErr);
-          renderMessages();
-          setStatus(
-            "请求失败，请确认教师端正在运行，并重新打开老师提供的课堂链接。流式错误：" +
-              streamErr.message +
-              "；普通接口错误：" +
-              fallbackErr.message,
-            "error"
-          );
-        }
+        setStatus("回答完成，已加入本课对话。", "ok");
+      } catch (error) {
+        if (scope !== lessonScope) return;
+        if (messages.at(-1) === question) messages.pop();
+        renderMessages();
+        chatInputEl.value = cleanText;
+        if (error.status === 401 || error.status === 403) await checkLesson();
+        if (scope !== lessonScope) return;
+        const reason = error.name === "AbortError" ? "已停止生成" : "回答未完成";
+        setStatus(reason + "，未保存本轮对话。可点击“发送问题”重试。" +
+          (error.status === 409 ? "课堂资料已更改。" : ""), "warn");
       } finally {
-        activeController = null;
+        if (activeController === controller) activeController = null;
         setGeneratingState(false);
       }
     }
@@ -1165,7 +1038,7 @@ for i in range(3):
     });
 
     clearBtnEl.addEventListener("click", () => {
-      messages = [...DEFAULT_MESSAGES];
+      messages = [];
       saveStoredMessages();
       renderMessages();
       setStatus("本地对话历史已清空。", "ok");
@@ -1188,17 +1061,28 @@ for i in range(3):
     } else {
       showClassroomGate("正在验证课堂状态，请稍候。 ");
       setStatus("正在连接课堂……", "warn");
-      joinClassroom()
+      const enter = () => joinClassroom()
         .then(() => {
           openDemoClassroom();
           setStatus("课堂已连接。", "ok");
         })
         .catch((error) => {
-          classroomReady = false;
-          setGeneratingState(false);
+          clearLesson();
           showClassroomGate(error.message, true);
           setStatus(error.message + "，请重新打开老师提供的课堂链接。", "error");
         });
+      document.querySelector("#rejoinBtn").addEventListener("click", () => {
+        showClassroomGate("正在重新加入课堂…");
+        enter();
+      });
+      enter();
+      setInterval(checkLesson, 3000);
+      document.addEventListener("visibilitychange", () => {
+        if (!classroomReady) return;
+        if (document.hidden) showClassroomGate("正在确认课堂状态…");
+        else checkLesson();
+      });
+      window.addEventListener("pageshow", event => { if (event.persisted) checkLesson(); });
     }
   </script>
 </body>

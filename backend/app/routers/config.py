@@ -68,8 +68,6 @@ async def update_scenario(
     request: ScenarioUpdateRequest,
     current_teacher: dict[str, Any] = Depends(require_admin),
 ) -> TeachingScenario:
-    if request.knowledge_source_id:
-        knowledge_store.get_source(request.knowledge_source_id)
     current = runtime_config.data.scenarios.get(scenario_id, TeachingScenario())
     new_source = request.knowledge_source_id if "knowledge_source_id" in request.model_fields_set else current.knowledge_source_id
     scope = request.knowledge_scope if request.knowledge_scope is not None else current.knowledge_scope
@@ -78,5 +76,6 @@ async def update_scenario(
         request = request.model_copy(update={"knowledge_scope": scope})
     if "knowledge_scope" in request.model_fields_set and request.knowledge_scope is None:
         raise HTTPException(status_code=400, detail="课堂资料范围不能为 null")
-    knowledge_store.validate_scope(new_source, scope)
+    if new_source != current.knowledge_source_id or "knowledge_scope" in request.model_fields_set:
+        knowledge_store.validate_scope(new_source, scope)
     return runtime_config.update_scenario(scenario_id, request)

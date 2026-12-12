@@ -142,9 +142,9 @@ def test_student_page_persists_history_and_joins_silently() -> None:
 
     assert "POST" in page and "/classroom/join" in page
     assert '"X-Student-Token"' in page
-    assert "localStorage.getItem(HISTORY_STORAGE_KEY)" in page
+    assert "sessionStorage.getItem(HISTORY_STORAGE_KEY)" in page
     assert "localStorage.setItem(" in page
-    assert "messages.slice(-MAX_MESSAGES_TO_SEND)" in page
+    assert "EduGateClient.classroomMessages(messages)" in page
     assert "sessionStorage.setItem(SESSION_STORAGE_KEY" in page
     assert "DEVICE_ID_STORAGE_KEY" in page
     assert "crypto.randomUUID" in page

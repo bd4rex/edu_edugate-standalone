@@ -8,7 +8,7 @@ import zipfile
 
 import pytest
 
-from app.portable import DirectoryLock, contained_directory, instance_id, portable_environment, stage_upgrade
+from app.portable import package_manifest, DirectoryLock, contained_directory, instance_id, portable_environment, stage_upgrade
 from desktop import edugate_standalone as launcher
 
 
@@ -187,3 +187,50 @@ def test_portable_embedding_corruption_fails_closed_without_remote_fetch(tmp_pat
     assert not model.signature
     assert model.query("test") is None
     assert model.passages(["test"]) == []
+
+
+def test_program_manifest_excludes_own_manifest_and_rejects_personal_files(tmp_path):
+    program = tmp_path / "clean bundle"
+    runtime = program / "_internal"
+    runtime.mkdir(parents=True)
+    (runtime / "app.dat").write_bytes(b"demo")
+    (program / "EduGate-Standalone.exe").write_bytes(b"test")
+    (program / "package.json").write_text("{}")
+    manifest = package_manifest(program, "2.5.0")
+    assert manifest["files"]["_internal/app.dat"] == {"size": 4, "sha256": hashlib.sha256(b"demo").hexdigest()}
+    assert set(manifest["files"]) == {"_internal/app.dat", "EduGate-Standalone.exe"}
+    (program / "data").mkdir()
+    (program / "data/teacher.txt").write_text("private")
+    with pytest.raises(ValueError):
+        package_manifest(program, "2.5.0")
+
+
+@pytest.mark.parametrize("problem", ["disk", "duplicate", "platform", "missing-entry", "missing-runtime", "checksum"])
+def test_incomplete_program_is_rejected_before_staging(tmp_path, monkeypatch, problem):
+    from types import SimpleNamespace
+    package = tmp_path / "test.zip"
+    exe = "EduGate-Standalone.exe"
+    runtime = "_internal/runtime.txt"
+    files = {exe: b"test", runtime: b"lib"}
+    if problem == "missing-runtime":
+        del files[runtime]
+    manifest = {"format":1, "platform":"windows-amd64", "product":"EduGate-Standalone", "version":"test",
+                "files":{name: {"size":len(data),"sha256":hashlib.sha256(data).hexdigest()} for name,data in files.items()}}
+    if problem == "platform":
+        manifest["platform"] = "other"
+    elif problem == "missing-entry":
+        del manifest["files"][exe]
+    elif problem == "checksum":
+        manifest["files"][exe]["size"] = 12
+    elif problem == "disk":
+        monkeypatch.setattr("app.portable.shutil.disk_usage", lambda _: SimpleNamespace(free=0))
+    with zipfile.ZipFile(package, "w") as z:
+        z.writestr("package.json", json.dumps(manifest))
+        for name, data in files.items():
+            z.writestr(name, data)
+        if problem == "duplicate":
+            z.writestr(exe.upper(), b"copy")
+    stage = tmp_path / "stage"
+    with pytest.raises(ValueError):
+        stage_upgrade(package, stage)
+    assert not stage.exists()

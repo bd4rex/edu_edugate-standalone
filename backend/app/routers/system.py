@@ -43,7 +43,7 @@ router = APIRouter()
 @router.get("/admin/dashboard", dependencies=[Depends(require_admin)])
 async def admin_dashboard() -> dict[str, Any]:
     return {
-        **business_db.dashboard(),
+        **(await run_in_threadpool(business_db.dashboard)),
         "scenario_count": len(runtime_config.data.scenarios),
         "model_catalog_count": len(runtime_config.data.model_catalog),
         "knowledge_source_count": len(knowledge_store.list_sources()),
@@ -54,7 +54,7 @@ async def admin_dashboard() -> dict[str, Any]:
 
 @router.get("/admin/logs", dependencies=[Depends(require_admin)])
 async def admin_logs(limit: int = 50) -> list[dict[str, Any]]:
-    return business_db.list_logs(limit=min(max(limit, 1), 200))
+    return await run_in_threadpool(business_db.list_logs, limit=min(max(limit, 1), 200))
 
 
 @router.get("/admin/system/status", dependencies=[Depends(require_admin)])
@@ -81,7 +81,7 @@ async def admin_system_status() -> dict[str, Any]:
 
 @router.get("/admin/system/launcher-logs", dependencies=[Depends(require_admin)])
 async def admin_launcher_logs(limit: int = 200) -> dict[str, Any]:
-    return {"lines": launcher_log_tail(limit)}
+    return {"lines": await run_in_threadpool(launcher_log_tail, limit)}
 
 
 @router.get("/admin/system/settings", dependencies=[Depends(require_admin)])
@@ -145,9 +145,16 @@ async def admin_download_backup() -> FileResponse:
 async def admin_restore_backup(file: UploadFile = File(...)) -> dict[str, Any]:
     if not system_control.supervised:
         raise HTTPException(status_code=409, detail="Restore requires the EduGate supervised launcher")
-    await save_restore_archive(file)
-    if not system_control.request("restart"):
-        raise HTTPException(status_code=409, detail="Could not schedule EduGate restart")
+    # Only a successful, clean restart receives this transaction's identifier.
+    stage = await save_restore_archive(file)
+    try:
+        if not system_control.request("restart", restore_id=stage.name):
+            raise HTTPException(status_code=409, detail="已有其他操作，未安排恢复。")
+    except BaseException as error:
+        await run_in_threadpool(shutil.rmtree, stage, True)
+        if isinstance(error, (RuntimeError, OSError)):
+            raise HTTPException(503, "无法安排重启，未执行恢复。请查看启动日志。") from error
+        raise
     return {"status": "restore_scheduled", "message": "EduGate will restart and restore the backup"}
 
 

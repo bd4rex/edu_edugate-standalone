@@ -9,29 +9,39 @@ import threading
 from ctypes import wintypes
 from pathlib import Path
 
+from app.portable import replace_file
+
 
 class SecretStore:
     PORTABLE_FORMAT = "portable-plain-v1"
 
-    def __init__(self, path: str, *, mode: str = "dpapi") -> None:
+    def __init__(self, path: str, *, mode: str = "dpapi", classroom: bool = False) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.mode = mode
+        self._classroom = classroom
         self._lock = threading.RLock()
         self._data, migrated = self._load()
         if migrated:
-            self._save_locked()
+            self._save_locked(self._data)
 
     def set(self, key: str, value: str) -> None:
         with self._lock:
-            self._data[key] = value if self.mode == "portable" else _protect(value.encode("utf-8"))
-            self._save_locked()
+            encoded = value if self.mode == "portable" else _protect(value.encode("utf-8"))
+            self._save_locked({**self._data, key: encoded})
 
     def ensure_platform_key(self, default: str | None = None) -> None:
         """Initialize once; an existing key or explicit disabled entry is retained."""
         with self._lock:
+            values = dict(self._data)
             if not self.has("system:platform_api_key"):
-                self.set("system:platform_api_key", default or f"eg_{secrets.token_urlsafe(16)}")
+                key = default or f"eg_{secrets.token_urlsafe(16)}"
+                values["system:platform_api_key"] = key if self.mode == "portable" else _protect(key.encode())
+            if self._classroom and not values.get("system:classroom_token"):
+                token = secrets.token_urlsafe(24)
+                values["system:classroom_token"] = token if self.mode == "portable" else _protect(token.encode())
+            if values != self._data:
+                self._save_locked(values)
 
     def get(self, key: str | None, *, default: str | None = None) -> str | None:
         if not key:
@@ -55,21 +65,26 @@ class SecretStore:
         if not key:
             return
         with self._lock:
-            if self._data.pop(key, None) is not None:
-                self._save_locked()
+            if key in self._data:
+                self._save_locked({k: v for k, v in self._data.items() if k != key})
 
     def _load(self) -> tuple[dict[str, str], bool]:
-        if not self.path.exists():
-            return {}, False
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return {}, False
-        if not isinstance(data, dict):
-            return {}, False
-        if data.get("format") == self.PORTABLE_FORMAT and isinstance(data.get("secrets"), dict):
-            return {str(key): str(value) for key, value in data["secrets"].items()}, False
-        legacy = {str(key): str(value) for key, value in data.items()}
+        except (OSError, ValueError) as error:
+            raise RuntimeError("无法读取密钥文件。已保留原文件，请检查 U 盘或从备份恢复。") from error
+        secrets_data, portable = self.validate_payload(data)
+        if self._classroom and portable and (
+            "system:platform_api_key" not in secrets_data or not secrets_data.get("system:classroom_token")
+        ):
+            raise RuntimeError("缺少平台密钥状态或课堂令牌。请保留原文件并从备份恢复。")
+        if portable:
+            if self.mode != "portable":
+                raise RuntimeError("请通过便携启动器打开这份密钥文件。")
+            return secrets_data, False
+        legacy = secrets_data
         if self.mode != "portable":
             return legacy, False
         migrated = {
@@ -78,21 +93,39 @@ class SecretStore:
         }
         return migrated, True
 
-    def _save_locked(self) -> None:
+    @classmethod
+    def validate_payload(cls, data: object) -> tuple[dict[str, str], bool]:
+        message = "密钥文件格式不完整。原文件已保留，请从备份恢复。"
+        if not isinstance(data, dict) or not data:
+            raise RuntimeError(message)
+        portable = "format" in data or "secrets" in data
+        if portable and data.get("format") != cls.PORTABLE_FORMAT:
+            raise RuntimeError(message)
+        values = data.get("secrets") if portable else data
+        if not isinstance(values, dict) or not all(k and isinstance(v, str) for k, v in values.items()):
+            raise RuntimeError(message)
+        return values, portable
+
+    def _save_locked(self, values: dict[str, str] | None = None) -> None:
+        values = self._data if values is None else values
         temp = self.path.with_suffix(self.path.suffix + ".tmp")
         data: dict[str, object]
         if self.mode == "portable":
-            data = {"format": self.PORTABLE_FORMAT, "secrets": self._data}
+            data = {"format": self.PORTABLE_FORMAT, "secrets": values}
         else:
-            data = self._data
+            data = values
         payload = json.dumps(data, ensure_ascii=False, indent=2)
-        with temp.open("w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, self.path)
-        if os.name != "nt":
-            os.chmod(self.path, 0o600)
+        try:
+            with temp.open("w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if os.name != "nt":
+                os.chmod(temp, 0o600)
+            replace_file(temp, self.path)
+        finally:
+            temp.unlink(missing_ok=True)
+        self._data = values
 
 
 if os.name == "nt":

@@ -1,66 +1,13 @@
 from __future__ import annotations
 
-import logging
 import os
 import stat
 import sys
-import zipfile
 from pathlib import Path
 
 import pytest
 
 from desktop import edugate_standalone as launcher
-
-
-def _configure_launcher_paths(monkeypatch: pytest.MonkeyPatch, data_dir: Path) -> Path:
-    archive = data_dir / "pending-restore.zip"
-    config_path = data_dir.parent / "config" / "edugate.env"
-    monkeypatch.setattr(launcher, "DATA_DIR", data_dir)
-    monkeypatch.setattr(launcher, "CONFIG_PATH", config_path)
-    monkeypatch.setattr(launcher, "RESTORE_ARCHIVE", archive)
-    return archive
-
-
-def test_pending_restore_replaces_configuration_and_knowledge(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    archive = _configure_launcher_paths(monkeypatch, tmp_path)
-    knowledge = tmp_path / "knowledge_files"
-    knowledge.mkdir()
-    (knowledge / "old.txt").write_text("old", encoding="utf-8")
-    published = tmp_path / "published_pages"
-    published.mkdir()
-    (published / "old.html").write_text("old", encoding="utf-8")
-    with zipfile.ZipFile(archive, "w") as backup:
-        backup.writestr(".env", "DEFAULT_MODEL=restored\n")
-        backup.writestr("knowledge_files/new.txt", "new")
-        backup.writestr("published_pages/index.json", '{"version": 1}')
-        backup.writestr("published_pages/page-1234567890abcdef/index.html", "<html>new</html>")
-
-    launcher.apply_pending_restore(logging.getLogger("test-launcher"))
-
-    assert (tmp_path.parent / "config" / "edugate.env").read_text(encoding="utf-8") == "DEFAULT_MODEL=restored\n"
-    assert not (knowledge / "old.txt").exists()
-    assert (knowledge / "new.txt").read_text(encoding="utf-8") == "new"
-    assert not (published / "old.html").exists()
-    assert (published / "page-1234567890abcdef" / "index.html").read_text(encoding="utf-8") == "<html>new</html>"
-    assert not archive.exists()
-
-
-def test_pending_restore_rejects_path_traversal(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    archive = _configure_launcher_paths(monkeypatch, tmp_path)
-    with zipfile.ZipFile(archive, "w") as backup:
-        backup.writestr("../outside.txt", "unsafe")
-
-    with pytest.raises(ValueError, match="Unsafe backup path"):
-        launcher.apply_pending_restore(logging.getLogger("test-launcher"))
-
-    assert not (tmp_path.parent / "outside.txt").exists()
-    assert archive.exists()
 
 
 def test_healthcheck_requires_edugate_identity_header(monkeypatch: pytest.MonkeyPatch) -> None:

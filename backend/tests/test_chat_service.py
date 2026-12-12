@@ -251,7 +251,9 @@ def test_stream_helpers_cover_sync_sources_connection_errors_and_missing_done(
         )
         return b"".join([chunk async for chunk in stream])
 
-    assert b"partial" in asyncio.run(consume())
+    interrupted = asyncio.run(consume())
+    assert b"partial" in interrupted and b"event: error" in interrupted and b"data: [DONE]" not in interrupted
     assert logs[-1]["stream_done"] is False
     assert logs[-1]["stream_finish_reason"] == "ended_without_done"
     assert records[-1]["output_content"] == "partial"
+    assert logs[-1]["status_code"] == records[-1]["status_code"] == 502

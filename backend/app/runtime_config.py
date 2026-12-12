@@ -9,6 +9,7 @@ from fastapi import HTTPException, status
 
 from app.config import settings
 from app.secret_store import SecretStore
+from app.portable import replace_file
 from app.knowledge_policy import KnowledgePolicy
 from app.schemas import (
     ModelCatalogItem,
@@ -31,8 +32,8 @@ class RuntimeConfig:
         self.data = self._load()
         self._migrate_plaintext_secrets()
         needs_save = not self.data.legacy_runtime_migration_complete or self._legacy_teacher_policy_migrated
-        self._ensure_standalone_default_model()
         if needs_save:
+            self._ensure_standalone_default_model()
             self.data.legacy_runtime_migration_complete = True
             self.save()
         self._migrate_model_identities()
@@ -105,15 +106,20 @@ class RuntimeConfig:
         if changed:
             self.save()
 
-    def save(self) -> None:
+    def save(self, candidate: RuntimeConfigData | None = None) -> None:
         with self._lock:
+            candidate = candidate if candidate is not None else self.data
             temp = self._path.with_suffix(self._path.suffix + ".tmp")
-            payload = self.data.model_dump_json(indent=2)
-            with temp.open("w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp, self._path)
+            payload = candidate.model_dump_json(indent=2)
+            try:
+                with temp.open("w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                replace_file(temp, self._path)
+            finally:
+                temp.unlink(missing_ok=True)
+            self.data = candidate
 
     def save_provider(self, request: ModelProviderConnectionRequest, api_key: str) -> ModelProviderConfig:
         """Persist a connection even before any models can be discovered/imported."""
@@ -149,8 +155,7 @@ class RuntimeConfig:
 
     def update_knowledge_policy(self, policy: KnowledgePolicy) -> KnowledgePolicy:
         with self._lock:
-            self.data.knowledge_policy = KnowledgePolicy.model_validate(policy.model_dump())
-            self.save()
+            self.save(self.data.model_copy(update={"knowledge_policy": policy.model_copy(deep=True)}))
             return self.data.knowledge_policy.model_copy(deep=True)
 
     def update_scenario(self, scenario_id: str, request: ScenarioUpdateRequest) -> TeachingScenario:
@@ -158,8 +163,7 @@ class RuntimeConfig:
             current = self.data.scenarios.get(scenario_id, TeachingScenario())
             changes = request.model_dump(exclude_unset=True)
             updated = TeachingScenario.model_validate({**current.model_dump(), **changes})
-            self.data.scenarios[scenario_id] = updated
-            self.save()
+            self.save(self.data.model_copy(update={"scenarios": {**self.data.scenarios, scenario_id: updated}}))
             return updated
 
     def upsert_model(self, request: ModelCatalogItem) -> ModelCatalogItem:

@@ -16,7 +16,6 @@ import uuid
 import urllib.error
 import urllib.request
 import webbrowser
-import zipfile
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -38,6 +37,7 @@ FRONTEND_DIR = RESOURCE_DIR / "frontend"
 DATA_DIR = Path((None if getattr(sys, "frozen", False) else os.getenv("EDUGATE_DATA_DIR")) or APP_DIR / "data").resolve()
 CONFIG_PATH = Path((None if getattr(sys, "frozen", False) else os.getenv("EDUGATE_CONFIG_PATH")) or APP_DIR / "config" / "edugate.env").resolve()
 sys.path.insert(0, str(BACKEND_DIR))
+from app import restore
 from app.portable import DATA_PATHS, DirectoryLock, contained_directory, instance_id, portable_environment, sha256_file, write_json
 LEGACY_DATA_DIR = (
     Path(os.getenv("LOCALAPPDATA") or os.getenv("APPDATA") or Path.home()) / "EduGate"
@@ -51,22 +51,13 @@ REQUIRED_BACKEND_MODULES = (
     "pypdf",
     "psutil",
 )
-RESTORE_ARCHIVE = DATA_DIR / "pending-restore.zip"
-RESTORABLE_FILES = {
-    ".env",
-    "config/edugate.env",
-    "edugate.sqlite3",
-    "knowledge.sqlite3",
-    "runtime_config.json",
-    "secrets.json",
-}
-IGNORED_RESTORE_FILES = {"backup-info.json"}
 
 
 def main(argv: list[str] | None = None) -> int:
-    global APP_DIR, DATA_DIR, CONFIG_PATH, RESTORE_ARCHIVE
+    global APP_DIR, DATA_DIR, CONFIG_PATH
     parser = argparse.ArgumentParser(description="EduGate portable classroom")
     parser.add_argument("--portable-dir", type=Path, help="Explicit isolated profile directory (testing/advanced use)")
+    parser.add_argument("--restore-id", help=argparse.SUPPRESS)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--no-exit-notice", action="store_true")
     args = parser.parse_args(argv)
@@ -74,7 +65,6 @@ def main(argv: list[str] | None = None) -> int:
         APP_DIR = args.portable_dir.resolve()
         DATA_DIR = APP_DIR / "data"
         CONFIG_PATH = APP_DIR / "config" / "edugate.env"
-        RESTORE_ARCHIVE = DATA_DIR / "pending-restore.zip"
     if getattr(sys, "frozen", False) or args.portable_dir:
         contained_directory(APP_DIR, DATA_DIR)
         contained_directory(APP_DIR, CONFIG_PATH.parent)
@@ -96,15 +86,22 @@ def main(argv: list[str] | None = None) -> int:
     try:
         identity = instance_id(DATA_DIR)
         write_json(state_path, {"instance_id": identity, "run_id": run_id, "pid": os.getpid(), "status": "starting"})
-        ensure_runtime_environment()
         configure_logging()
+        if restore.rollback(DATA_DIR, CONFIG_PATH):
+            logging.getLogger("edugate.launcher").warning("已撤回上次未完成的恢复。")
+        if args.restore_id:
+            restore.activate(DATA_DIR, CONFIG_PATH, args.restore_id)
+        ensure_runtime_environment()
         logger = logging.getLogger("edugate.launcher")
         if missing_backend_modules():
             raise RuntimeError("运行环境不完整，请重新解压完整便携包（不要只复制 EXE）。")
-        apply_pending_restore(logger)
         from dotenv import dotenv_values
         environment = portable_environment(dotenv_values(CONFIG_PATH, interpolate=False), app_dir=APP_DIR,
             data_dir=DATA_DIR, config_path=CONFIG_PATH, frontend_dir=FRONTEND_DIR)
+        if args.restore_id:
+            environment["EDUGATE_RESTORE_ID"] = args.restore_id
+        else:
+            environment.pop("EDUGATE_RESTORE_ID", None)
         environment.update(EDUGATE_INSTANCE_ID=identity, EDUGATE_RUN_ID=run_id,
             EDUGATE_AUTO_OPEN="false" if args.no_browser else "true",
             EDUGATE_EXIT_NOTICE="false" if args.no_exit_notice else "true",
@@ -168,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
         logging.shutdown()
         lock.release()
     if result == 0 and action["value"] == "restart":
-        restart_process()
+        restart_process(system_control.restore_id)
     return result
 
 
@@ -366,61 +363,19 @@ def reserve_listener(preferred: int, *, attempts: int = 20) -> socket.socket:
     raise RuntimeError(f"No available EduGate port found from {preferred}")
 
 
-def apply_pending_restore(logger: logging.Logger) -> None:
-    if not RESTORE_ARCHIVE.exists():
-        return
-    staging = DATA_DIR / ".restore-staging"
-    shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(parents=True, exist_ok=True)
-    try:
-        with zipfile.ZipFile(RESTORE_ARCHIVE) as archive:
-            for member in archive.infolist():
-                path = Path(member.filename)
-                if path.is_absolute() or ".." in path.parts:
-                    raise ValueError(f"Unsafe backup path: {member.filename}")
-                if member.is_dir():
-                    continue
-                allowed = (
-                    member.filename in RESTORABLE_FILES
-                    or member.filename in IGNORED_RESTORE_FILES
-                    or member.filename.startswith("knowledge_files/")
-                    or member.filename.startswith("published_pages/")
-                )
-                if not allowed:
-                    raise ValueError(f"Unsupported backup entry: {member.filename}")
-                archive.extract(member, staging)
-        for name in RESTORABLE_FILES:
-            source = staging / name
-            if source.exists():
-                target = CONFIG_PATH if name in {".env", "config/edugate.env"} else DATA_DIR / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(source, target)
-        restored_knowledge = staging / "knowledge_files"
-        if restored_knowledge.exists():
-            current_knowledge = DATA_DIR / "knowledge_files"
-            shutil.rmtree(current_knowledge, ignore_errors=True)
-            shutil.move(str(restored_knowledge), str(current_knowledge))
-        restored_published_pages = staging / "published_pages"
-        if restored_published_pages.exists():
-            current_published_pages = DATA_DIR / "published_pages"
-            shutil.rmtree(current_published_pages, ignore_errors=True)
-            shutil.move(str(restored_published_pages), str(current_published_pages))
-        logger.info("Pending backup restored successfully")
-        RESTORE_ARCHIVE.unlink(missing_ok=True)
-    except Exception:
-        logger.exception("Pending backup restore failed")
-        raise
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
-
-
-def restart_process() -> None:
+def restart_process(restore_id: str | None = None) -> None:
+    args = list(sys.argv[1:])
+    if "--restore-id" in args:
+        pos = args.index("--restore-id")
+        del args[pos:pos + 2]
+    if restore_id:
+        args.extend(["--restore-id", restore_id])
     if getattr(sys, "frozen", False):
-        command = [sys.executable, *sys.argv[1:]]
+        command = [sys.executable, *args]
     else:
         executable = Path(sys.executable)
         pythonw = executable.with_name("pythonw.exe")
-        command = [str(pythonw if pythonw.exists() else executable), str(Path(__file__).resolve()), *sys.argv[1:]]
+        command = [str(pythonw if pythonw.exists() else executable), str(Path(__file__).resolve()), *args]
     creationflags = 0
     if os.name == "nt":
         creationflags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP

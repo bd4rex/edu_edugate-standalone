@@ -114,6 +114,13 @@ async def citation(chunk_id: str, version: str = "", student: StudentIdentity = 
         if decision != "allowed":
             raise HTTPException(status_code=403 if decision == "blocked" else 503,
                 detail=policy.message if decision == "blocked" else POLICY_UNAVAILABLE_MESSAGE)
+    current = runtime_config.get_scenario("default")
+    if (current.knowledge_source_id != scenario.knowledge_source_id or current.knowledge_scope != scenario.knowledge_scope
+            or runtime_config.data.knowledge_policy.signature != policy.signature):
+        raise HTTPException(409, detail="课堂范围或规则已更新，请重新提问")
+    if policy.active:
+        hit = await run_in_threadpool(knowledge_store.citation, chunk_id, scenario.knowledge_source_id,
+                                      scenario.knowledge_scope, content_hash=hit.content_hash)
     if student.lease and student.lease.revoked:
         raise HTTPException(status_code=403, detail="课堂已经结束")
     return hit

@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
 from app.portable import instance_id as portable_instance_id
+from app import restore
 from app.db import BusinessDB, latest_user_preview, now_ms
 from app.knowledge import KnowledgeFile, KnowledgeScanResult, KnowledgeSource, KnowledgeStore
 from app.litellm_client import LiteLLMClient
@@ -80,7 +81,8 @@ business_db = BusinessDB(
     write_flush_interval_ms=settings.db_write_flush_interval_ms,
     cleanup_interval_seconds=settings.db_cleanup_interval_seconds,
 )
-secret_store = SecretStore(settings.secret_store_path, mode=settings.secret_store_mode)
+secret_store = SecretStore(settings.secret_store_path, mode=settings.secret_store_mode,
+                           classroom=settings.deployment_mode == "standalone")
 instance_id = portable_instance_id(Path(settings.data_dir))
 if settings.deployment_mode == "standalone":
     secret_store.ensure_platform_key(settings.platform_api_key)
@@ -141,6 +143,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         knowledge_store.start_job("reindex")
     if settings.portable_mode:
         classroom_access.end()
+        if task := os.getenv("EDUGATE_RESTORE_ID"):
+            restore.confirm(Path(settings.data_dir), task)
     try:
         yield
     finally:

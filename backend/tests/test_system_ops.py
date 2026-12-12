@@ -87,10 +87,13 @@ def test_backup_contains_consistent_databases_and_knowledge(tmp_path: Path, monk
     (published_pages_dir / "index.json").write_text('{"version": 1}', encoding="utf-8")
     (data_dir / ".env").write_text("EDUGATE_MODE=standalone\n", encoding="utf-8")
     (data_dir / "runtime_config.json").write_text("{}", encoding="utf-8")
+    (data_dir / "secrets.json").write_text("{}", encoding="utf-8")
     for name in ("edugate.sqlite3", "knowledge.sqlite3"):
         with sqlite3.connect(data_dir / name) as conn:
             conn.execute("CREATE TABLE sample (value TEXT)")
             conn.execute("INSERT INTO sample VALUES ('ok')")
+            if name == "knowledge.sqlite3":
+                conn.execute("CREATE TABLE files (source_id, filename, path, content_hash, index_error)")
 
     monkeypatch.setattr(settings, "data_dir", str(data_dir))
     monkeypatch.setattr(settings, "sqlite_db_path", str(data_dir / "edugate.sqlite3"))
@@ -114,7 +117,7 @@ def test_backup_contains_consistent_databases_and_knowledge(tmp_path: Path, monk
         shutil.rmtree(archive.parent, ignore_errors=True)
 
 
-def test_restore_upload_is_validated_and_staged(tmp_path: Path, monkeypatch) -> None:
+def test_partial_upload_cannot_be_mistaken_for_a_full_backup(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(settings, "data_dir", str(tmp_path))
     content = BytesIO()
     with zipfile.ZipFile(content, "w") as archive:
@@ -122,10 +125,9 @@ def test_restore_upload_is_validated_and_staged(tmp_path: Path, monkeypatch) -> 
         archive.writestr("backup-info.json", "{}")
     upload = UploadFile(filename="backup.zip", file=BytesIO(content.getvalue()))
 
-    target = asyncio.run(save_restore_archive(upload))
-
-    assert target == tmp_path / "pending-restore.zip"
-    assert target.exists()
+    with pytest.raises(HTTPException, match="备份不完整"):
+        asyncio.run(save_restore_archive(upload))
+    assert not list((tmp_path / "restores").iterdir())
 
 
 @pytest.mark.parametrize(

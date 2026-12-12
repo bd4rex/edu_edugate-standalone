@@ -51,10 +51,15 @@
   }
 
   class EduGateClient {
+    static classroomMessages(messages) {
+      return messages.slice(-10).map(({ role, content }) => ({ role, content }));
+    }
+
     constructor(options) {
       const config = options || {};
       this.baseUrl = normalizeBaseUrl(config.baseUrl || global.location?.origin);
       this.classToken = String(config.classToken || "").trim();
+      this.renewSession = config.renewSession !== false;
       this.scenarioId = String(config.scenarioId || "default").trim();
       this.computerName = String(config.computerName || "").trim();
       if (!this.baseUrl) throw new Error("EduGate baseUrl is required");
@@ -106,7 +111,7 @@
       await this.ensureSession(options);
       const getPolicy = () => fetch(`${this.baseUrl}/classroom/python-config`, {headers: {"X-Student-Token": this.studentToken}, signal: options.signal});
       let policyResponse = await getPolicy();
-      if (policyResponse.status === 401) {
+      if (policyResponse.status === 401 && this.renewSession) {
         this.clearSession();
         await this.join(options);
         policyResponse = await getPolicy();
@@ -148,7 +153,7 @@
       const config = options || {};
       await this.ensureSession(config);
       let response = await this._streamRequest(messages, config);
-      if (response.status === 401) {
+      if (response.status === 401 && this.renewSession) {
         this.clearSession();
         await this.join(config);
         response = await this._streamRequest(messages, config);
@@ -185,7 +190,7 @@
             }
             yield payload;
           }
-          if (done) break;
+          if (done) throw new Error("回答中断，未收到完成标志。请手动重试。");
         }
       } finally {
         reader.releaseLock();

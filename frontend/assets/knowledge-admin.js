@@ -4,6 +4,7 @@
   const byId = (id) => document.getElementById(id);
   const fields = ["subject", "grade", "edition", "term", "chapter"];
   const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"}[char]));
+  let selectedIds = new Set(), explicitAll = false;
   let sourceId = "", appliedSource = null, filesStamp = "", dirty = false, polling = false, lastJob = "";
   let policyLoaded = false, policyDirty = false, savedPolicy = null, policyVersion = 0, policyLoad = 0;
   let scopeSaving = false, policySaving = false, searching = false, searchVersion = 0, resultContext = "";
@@ -15,9 +16,19 @@
     return {file_ids: [...(scope.file_ids || [])].sort(), ...Object.fromEntries(fields.map((key) => [key, scope[key] || ""]))};
   }
 
+  function selectionIssue() {
+    const visible = new Set(host.files().filter(file => file.source_id === sourceId &&
+      file.metadata?.audience !== "teacher" && !file.index_error).map(file => file.id));
+    const valid = [...selectedIds].filter(id => visible.has(id));
+    const stale = selectedIds.size - valid.length;
+    const cleared = !selectedIds.size && !explicitAll && sourceId === appliedSource &&
+      Boolean(host.scenario()?.knowledge_scope?.file_ids?.length);
+    return {stale, cleared, valid, unresolved: cleared || (stale > 0 && !valid.length)};
+  }
+
   function currentContext() {
     const scenario = host.scenario();
-    return JSON.stringify([scenario, savedPolicy]);
+    return JSON.stringify([scenario, savedPolicy, host.files().map(f => [f.id, f.content_hash, f.metadata, f.index_error])]);
   }
 
   function clearTrial() {
@@ -38,13 +49,18 @@
     const filters = fields.filter((key) => scope[key]).map((key) => `${labels[key]}：${scope[key]}`);
     byId("knowledge-trial-scope").textContent = source ? [scope.file_ids?.length ? `已选 ${scope.file_ids.length} 个文件` : "不限文件", ...filters].join(" · ") : scenario?.knowledge_strict ? "严格依据模式下将提示资料不足" : "当前允许使用通用知识";
     byId("knowledge-trial-policy").textContent = !policyLoaded ? "等待规则读取" : savedPolicy?.enabled ? (savedPolicy.topics.length ? `已启用 ${savedPolicy.topics.length} 个禁答话题` : "已开启，尚无禁答话题") : "未启用禁答话题";
+    const issue = selectionIssue();
     const strategyDirty = Boolean(host.strategyDirty?.());
     const pending = [dirty ? "课堂范围" : "", policyDirty ? "黑名单" : "", strategyDirty ? "教学策略" : ""].filter(Boolean);
     const notice = byId("knowledge-trial-notice");
     notice.hidden = !pending.length && policyLoaded;
     const steps = [dirty ? "到“课堂范围”应用设置" : "", policyDirty ? "保存左侧黑名单" : "", strategyDirty ? "到“控制”保存教学策略" : ""].filter(Boolean);
     notice.textContent = pending.length ? `${pending.join("和")}有未保存的修改。请先${steps.join("，")}，再试问。` : "请先读取黑名单规则后再试问。";
-    const unavailable = searching || scopeSaving || policySaving || !host.authenticated() || !policyLoaded || Boolean(pending.length);
+    if (issue.unresolved || (issue.stale && !dirty)) {
+      notice.hidden = false;
+      notice.textContent = "有已选资料失效。请到“课堂范围”重新选择文件，或明确选择“不限文件”后应用。";
+    }
+    const unavailable = !notice.hidden || searching || scopeSaving || policySaving || !host.authenticated() || !policyLoaded || Boolean(pending.length);
     byId("knowledge-search").disabled = unavailable || trialHistory.length >= 20;
     byId("knowledge-search-evidence").disabled = unavailable || !source;
     byId("knowledge-search").textContent = searching && busyKind === "answer" ? "正在生成并检查…" : trialHistory.length ? "继续追问" : "生成试问回答";
@@ -63,9 +79,23 @@
     byId("knowledge-scope-note").textContent = scopeError || (!applied ? "请先应用资料范围，学生问答和统一试问才会使用所选知识库。" : dirty ? "范围有修改，应用后才会影响学生问答和统一试问。" : "范围设置保存后生效；当前显示已应用的范围。");
     byId("knowledge-scope-note").classList.toggle("knowledge-warning", Boolean(scopeError));
     [byId("knowledge-scope-source"), byId("knowledge-save-scope"), byId("knowledge-clear-files"), ...fields.map((field) => byId(`knowledge-scope-${field}`)), ...byId("knowledge-scope-files").querySelectorAll("input")].forEach((input) => { input.disabled = scopeSaving; });
-    const selected = readScope().file_ids.length;
+    const issue = selectionIssue();
+    const selected = issue.valid.length;
+    byId("knowledge-save-scope").disabled = scopeSaving || issue.unresolved;
+    if (issue.stale || issue.cleared) {
+      state.textContent = issue.unresolved ? "需重新选择" : "有失效文件";
+      state.dataset.dirty = "true";
+      byId("knowledge-scope-note").textContent = issue.unresolved
+        ? "请重新选定资料，或点击“不限文件”后再应用。"
+        : "应用后只使用仍然有效的所选文件。";
+      byId("knowledge-scope-note").classList.add("knowledge-warning");
+    }
     const count = byId("knowledge-scope-files").querySelectorAll("input").length;
     byId("knowledge-file-selection").textContent = !count ? "请先在“资料管理”上传本课资料。" : selected ? `已选 ${selected} / ${count} 个文件，仍需符合右侧筛选。` : `不限文件 · 本库共 ${count} 个学生资料文件`;
+    if (issue.stale || issue.cleared) {
+      byId("knowledge-file-selection").textContent = issue.cleared ? "尚未选择替代资料"
+        : `已有 ${issue.stale} 个文件失效，仍可用 ${selected} 个。`;
+    }
     renderTrialContext();
   }
 
@@ -110,7 +140,7 @@
 
   function readScope() {
     return Object.fromEntries([
-      ["file_ids", [...byId("knowledge-scope-files").querySelectorAll("input:checked")].map((input) => input.value)],
+      ["file_ids", [...selectedIds]],
       ...fields.map((field) => [field, byId(`knowledge-scope-${field}`).value.trim()]),
     ]);
   }
@@ -122,13 +152,14 @@
     if (next !== appliedSource) { appliedSource = next; sourceId = next || host.sources()[0]?.id || ""; dirty = false; filesStamp = ""; }
     if (!sourceId) sourceId = host.sources()[0]?.id || "";
     const scope = dirty ? readScope() : (scenario.knowledge_scope || {file_ids: []});
+    if (!dirty) { selectedIds = new Set(scope.file_ids || []); explicitAll = false; }
     const options = host.sources().map((source) => `<option value="${escape(source.id)}">${escape(source.name)}</option>`).join("");
     if (byId("knowledge-scope-source").innerHTML !== options) byId("knowledge-scope-source").innerHTML = options;
     byId("knowledge-scope-source").value = sourceId;
     fields.forEach((field) => { if (!dirty) byId(`knowledge-scope-${field}`).value = scope[field] || ""; });
-    const files = host.files().filter((file) => file.source_id === sourceId && file.metadata?.audience !== "teacher");
+    const files = host.files().filter((file) => file.source_id === sourceId && file.metadata?.audience !== "teacher" && !file.index_error);
     const stamp = JSON.stringify([sourceId, files.map((file) => [file.id, file.filename])]);
-    const selectionChanged = !dirty && JSON.stringify(readScope().file_ids.sort()) !== JSON.stringify([...(scope.file_ids || [])].sort());
+    const selectionChanged = !dirty && JSON.stringify([...byId("knowledge-scope-files").querySelectorAll("input:checked")].map(input => input.value).sort()) !== JSON.stringify([...(scope.file_ids || [])].sort());
     if (filesStamp !== stamp || selectionChanged) {
       byId("knowledge-scope-files").innerHTML = files.map((file) => `<label><input type="checkbox" value="${escape(file.id)}" ${(scope.file_ids || []).includes(file.id) ? "checked" : ""} /><span>${escape(file.filename)}</span></label>`).join("") || '<p class="hint">本库暂无学生可用资料。</p>';
       filesStamp = stamp;
@@ -217,10 +248,16 @@
     const policy = info.question_policy;
     const questionLabel = policy === "blocked" ? `命中：${info.question_topic || "禁答话题"}` : policy === "unavailable" ? "检查暂不可用" : policy === "allowed" ? "已通过" : "未启用禁答话题";
     const decisions = {supported:"资料依据核对通过", assisted: hitCount ? `检索到 ${hitCount} 个资料片段` : "无资料命中，允许通用知识", no_evidence:"未找到资料依据", insufficient_evidence:"资料不足以回答", evidence_check_unavailable:"依据核对暂不可用", local_reply:"课堂范围说明", blocked_topic:"未继续检索或引用", policy_check_unavailable:"未执行"};
+    const evidence = info.retrieval_performed
+      ? (info.filtered_sources && !info.accepted_sources ? "已检索，所选依据均被过滤" : decisions[info.retrieval_decision])
+      : policy === "blocked" ? "未继续检索或引用" : "未检索";
+    const filter = !info.retrieval_performed ? "未执行" : info.filtered_sources
+      ? `已过滤 ${info.filtered_sources} 个片段（${info.filtered_topic}）`
+      : policy === "not_checked" ? "未启用禁答话题" : "未命中禁答词";
     const answerLabel = !info.generation_requested ? "课堂提示 / 拒答" : info.answer_policy === "blocked" ? "回答已被拦截" : info.answer_policy === "unavailable" ? "回答检查未通过" : info.answer_policy_checked ? "回答与引用已通过" : "回答已生成";
     const article = document.createElement("details");
     article.className = "trial-conversation-turn"; article.open = true;
-    article.innerHTML = `<summary>第 ${trialHistory.length / 2 + 1} 轮 · ${escape(query)}</summary><div class="trial-stage-row trial-answer-stages">${stage("1 · 提问黑名单",questionLabel,policy === "allowed" ? "pass" : ["blocked","unavailable"].includes(policy) ? "warning" : "idle")}${stage("2 · 课堂资料依据",decisions[info.retrieval_decision] || "未检索",["supported","assisted"].includes(info.retrieval_decision) ? "pass" : "warning")}${stage("3 · 最终回答",answerLabel,info.generation_requested && !["blocked","unavailable"].includes(info.answer_policy) ? "pass" : "warning")}</div><h3>学生会收到的回答</h3><div class="trial-answer-text">${escape(info.answer)}</div><p class="trial-result-note">${escape(host.modelName?.(info.model) || info.model)} · ${escape(info.elapsed_ms)} ms · 教师试问，不计入学生记录</p><div class="trial-answer-sources"></div>`;
+    article.innerHTML = `<summary>第 ${trialHistory.length / 2 + 1} 轮 · ${escape(query)}</summary><div class="trial-stage-row trial-answer-stages">${stage("1 · 提问黑名单",questionLabel,policy === "allowed" ? "pass" : ["blocked","unavailable"].includes(policy) ? "warning" : "idle")}${stage("2 · 课堂资料依据",evidence || "未检索",["supported","assisted"].includes(info.retrieval_decision) ? "pass" : "warning")}${stage("3 · 资料过滤",filter,info.filtered_sources ? "warning" : policy === "allowed" && info.retrieval_performed ? "pass" : "idle")}${stage("4 · 最终回答",answerLabel,info.generation_requested && !["blocked","unavailable"].includes(info.answer_policy) ? "pass" : "warning")}</div><h3>学生会收到的回答</h3><div class="trial-answer-text">${escape(info.answer)}</div><p class="trial-result-note">${escape(host.modelName?.(info.model) || info.model)} · ${escape(info.elapsed_ms)} ms · 教师试问，不计入学生记录</p><div class="trial-answer-sources"></div>`;
     for (const source of sources) {
       const detail = document.createElement("details"); detail.className = "knowledge-result";
       detail.innerHTML = `<summary><strong>[${escape(source.id)}] ${escape(source.filename)}</strong></summary><p class="hint">${escape(source.chapter || "正文")}${source.page ? ` · 第 ${source.page} 页/张` : ""}</p><pre>${escape(source.text)}</pre>`;
@@ -232,7 +269,7 @@
   }
 
   async function generateTrial() {
-    if (searching || dirty || policyDirty || host.strategyDirty?.() || scopeSaving || policySaving || !policyLoaded || trialHistory.length >= 20) { renderTrialContext(); return; }
+    if (searching || dirty || policyDirty || host.strategyDirty?.() || scopeSaving || policySaving || !policyLoaded || trialHistory.length >= 20 || byId("knowledge-search").disabled) { renderTrialContext(); return; }
     const query = byId("knowledge-question").value.trim();
     if (!query) { host.toast("请输入一个学生可能提出的问题。", true); byId("knowledge-question").focus(); return; }
     searching = true; busyKind = "answer";
@@ -243,9 +280,9 @@
     renderTrialContext();
     try {
       await host.refresh(); await loadPolicy();
-      if (version !== searchVersion || dirty || policyDirty || host.strategyDirty?.()) return;
+      if (version !== searchVersion || dirty || policyDirty || host.strategyDirty?.() || selectionIssue().stale) return;
       const context = currentContext();
-      const response = await host.request("/admin/classroom/trial", {method:"POST", body:JSON.stringify({messages:[...trialHistory,{role:"user",content:query}]})});
+      const response = await host.request("/admin/classroom/trial", {method:"POST", body:JSON.stringify({messages:EduGateClient.classroomMessages([...trialHistory,{role:"user",content:query}])})});
       if (version !== searchVersion || context !== currentContext()) return;
       if (!response.edugate_trial?.answer?.trim()) throw new Error("模型未返回可显示的文本回答，请检查模型服务后重试。");
       appendTrialAnswer(query, response);
@@ -329,11 +366,16 @@
   }
   byId("knowledge-tools").addEventListener("input", (event) => {
     if (event.target.id.startsWith("knowledge-scope-") || event.target.closest("#knowledge-scope-files")) {
+      if (event.target.closest("#knowledge-scope-files")) {
+        selectedIds = new Set([...byId("knowledge-scope-files").querySelectorAll("input:checked")].map(input => input.value));
+        explicitAll = false;
+      }
       if (event.target.id !== "knowledge-scope-source") markScopeDraft();
     }
   });
   byId("knowledge-save-scope").onclick = async () => {
-    if (scopeSaving) return;
+    const issue = selectionIssue();
+    if (scopeSaving || issue.unresolved) return;
     scopeSaving = true;
     scopeError = "";
     let saved = false;
@@ -342,7 +384,7 @@
     renderScopeState();
     try {
       if (!sourceId) throw new Error("请先在控制页选择课堂知识库。");
-      await host.request("/config/scenarios/default", {method:"PUT", body:JSON.stringify({knowledge_source_id:sourceId, knowledge_scope:readScope()})});
+      await host.request("/config/scenarios/default", {method:"PUT", body:JSON.stringify({knowledge_source_id:sourceId, knowledge_scope:{...readScope(), file_ids:issue.valid}})});
       saved = true;
       dirty = false; await host.refresh(); clearTrial(); renderScope(); host.toast("已应用课堂资料范围，可以前往统一试问。");
     } catch (error) {
@@ -355,11 +397,15 @@
   byId("knowledge-scope-source").onchange = () => {
     scopeError = "";
     sourceId = byId("knowledge-scope-source").value;
+    selectedIds.clear();
+    explicitAll = false;
     fields.forEach((field) => { byId(`knowledge-scope-${field}`).value = ""; });
     byId("knowledge-scope-files").querySelectorAll("input").forEach((input) => { input.checked = false; });
     dirty = true; filesStamp = ""; clearTrial(); renderScope();
   };
   byId("knowledge-clear-files").onclick = () => {
+    selectedIds.clear();
+    explicitAll = true;
     byId("knowledge-scope-files").querySelectorAll("input").forEach((input) => { input.checked = false; });
     markScopeDraft();
   };

@@ -187,3 +187,19 @@ def test_upgrade_rolls_back_program_entries_on_replacement_failure(tmp_path):
     assert (tmp_path / "EduGate-Standalone.exe").read_bytes() == b"original exe"
     assert (data / "student-work.txt").read_text() == "preserve this"
     assert not (data / "pending-upgrade.json").exists()
+
+
+@pytest.mark.parametrize("problem,expected", [("pending", 503), ("busy", 409), ("space", 400)])
+def test_upgrade_contention_and_low_space_leave_no_work_in_progress(upgrade_client, monkeypatch, problem, expected):
+    client, data = upgrade_client
+    if problem == "pending":
+        # During shutdown the common write guard runs before the upgrade handler.
+        monkeypatch.setattr(system.system_control, "pending_action", "restart")
+    elif problem == "busy":
+        monkeypatch.setattr(system.DirectoryLock, "acquire", lambda _: False)
+    else:
+        monkeypatch.setattr(system.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    response = client.post("/admin/system/upgrade", files={"file": ("release.zip", b"program")})
+    assert response.status_code == expected
+    assert not (data / "pending-upgrade.json").exists()
+    assert not list((data / "updates").glob("*"))

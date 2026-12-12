@@ -11,6 +11,7 @@ class SystemControl:
         self._callback: Callable[[str], None] | None = None
         self._prepare: Callable[[str], None] | None = None
         self.pending_action: str | None = None
+        self.restore_id: str | None = None
         self.shutdown_complete = False
         self.shutdown_error = ""
         self._lock = threading.RLock()
@@ -19,6 +20,7 @@ class SystemControl:
         with self._lock:
             self._callback = callback
             self._prepare = prepare
+            self.restore_id = None
             self.pending_action = None
             self.shutdown_complete = False
             self.shutdown_error = ""
@@ -38,19 +40,22 @@ class SystemControl:
         with self._lock:
             return self._callback is not None
 
-    def request(self, action: str) -> bool:
+    def request(self, action: str, *, restore_id: str | None = None) -> bool:
         with self._lock:
             callback = self._callback
             if callback is None or self.pending_action:
                 return False
             self.pending_action = action
+            self.restore_id = restore_id
         try:
             if self._prepare:
                 self._prepare(action)
+            threading.Timer(0.5, callback, args=(action,)).start()
         except Exception:
-            self.pending_action = None
+            with self._lock:
+                self.pending_action = None
+                self.restore_id = None
             raise
-        threading.Timer(0.5, callback, args=(action,)).start()
         return True
 
 
